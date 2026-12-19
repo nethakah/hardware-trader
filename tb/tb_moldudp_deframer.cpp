@@ -220,12 +220,179 @@ static void test_gap_detect(Vmoldudp_deframer *dut){
 
 }
 
+// feeds 1 whole packet (header + msgs), tlast on its final byte
+static void feed_packet(Vmoldudp_deframer *dut, uint64_t sequence, uint16_t msg_count, const uint8_t *itch, uint16_t len, int msgs,
+    uint8_t *out, size_t *out_len){
+    REQUIRES(dut != nullptr);
+    REQUIRES(msgs >= 0 && msgs <= 4);
+    //
+
+    uint8_t packet[256];
+    build_mold_header(&packet[0], sequence, msg_count);
+    size_t n = MOLD_HEADER_LEN;
+    for (int m = 0; m < msgs; m++){
+        n += build_mold_msg(&packet[n], itch, len);
+    }
+    for (size_t i = 0; i < n; i++){
+        feed_byte(dut, packet[i], i == n-1, out, out_len);
+    }
+}
+
+// MoldUDP64 sends a header-only packet (count 0) every second the feed is quiet, its seq = the next msg's seq
+static void test_heartbeat(Vmoldudp_deframer *dut){
+    REQUIRES(dut != nullptr);
+    //
+
+    std::printf("TESTING: heartbeat (count 0) between data packets\n");
+    reset(dut);
+
+    OrderDelete del;
+    del.stock_locate = 1;
+    del.tracking_num = 1;
+    del.timestamp = 1000;
+    del.order_ref_num = 100;
+    uint8_t itch_d[ORDER_DELETE_LEN];
+    build_order_delete(itch_d, del);
+
+    uint8_t out[8192];
+    size_t out_len = 0;
+    feed_packet(dut, 1000, 2, itch_d, ORDER_DELETE_LEN, 2, out, &out_len);
+    feed_packet(dut, 1002, 0, itch_d, ORDER_DELETE_LEN, 0, out, &out_len); // heartbeat
+    feed_packet(dut, 1002, 1, itch_d, ORDER_DELETE_LEN, 1, out, &out_len);
+    drain(dut, out, &out_len);
+
+    check(out_len, ORDER_DELETE_LEN*3, "only the 3 real msgs come out");
+    check(dut->gap_count, 0, "no gap");
+    check(dut->packet_error, 0, "no packet_error");
+    check(dut->packet_count, 3, "packet_count");
+    if (out_len == ORDER_DELETE_LEN*3){
+        check(std::memcmp(out + ORDER_DELETE_LEN*2, itch_d, ORDER_DELETE_LEN) == 0, 1, "msg after heartbeat intact");
+    }
+}
+
+// a heartbeat can be the first thing that shows a gap (its seq jumped)
+static void test_heartbeat_gap(Vmoldudp_deframer *dut){
+    REQUIRES(dut != nullptr);
+    //
+
+    std::printf("TESTING: heartbeat that shows a gap\n");
+    reset(dut);
+
+    OrderDelete del;
+    del.stock_locate = 1;
+    del.tracking_num = 1;
+    del.timestamp = 1000;
+    del.order_ref_num = 100;
+    uint8_t itch_d[ORDER_DELETE_LEN];
+    build_order_delete(itch_d, del);
+
+    uint8_t out[8192];
+    size_t out_len = 0;
+    feed_packet(dut, 1000, 2, itch_d, ORDER_DELETE_LEN, 2, out, &out_len);
+    feed_packet(dut, 1005, 0, itch_d, ORDER_DELETE_LEN, 0, out, &out_len); // 1002-1004 lost
+    feed_packet(dut, 1005, 1, itch_d, ORDER_DELETE_LEN, 1, out, &out_len);
+    drain(dut, out, &out_len);
+
+    check(dut->gap_count, 3, "gap_count (1005-1002), counted once");
+    check(out_len, ORDER_DELETE_LEN*3, "the 3 real msgs come out");
+    check(dut->packet_error, 0, "no packet_error");
+}
+
+// count 0xFFFF = end of session: header only, and it must not push expected seq 65535 ahead
+static void test_end_of_session(Vmoldudp_deframer *dut){
+    REQUIRES(dut != nullptr);
+    //
+
+    std::printf("TESTING: end of session (count 0xFFFF)\n");
+    reset(dut);
+
+    OrderDelete del;
+    del.stock_locate = 1;
+    del.tracking_num = 1;
+    del.timestamp = 1000;
+    del.order_ref_num = 100;
+    uint8_t itch_d[ORDER_DELETE_LEN];
+    build_order_delete(itch_d, del);
+
+    uint8_t out[8192];
+    size_t out_len = 0;
+    feed_packet(dut, 1000, 1, itch_d, ORDER_DELETE_LEN, 1, out, &out_len);
+    feed_packet(dut, 1001, 0xFFFF, itch_d, ORDER_DELETE_LEN, 0, out, &out_len);
+    feed_packet(dut, 1001, 1, itch_d, ORDER_DELETE_LEN, 1, out, &out_len); // a late repeat of the same seq is still in order
+    drain(dut, out, &out_len);
+
+    check(out_len, ORDER_DELETE_LEN*2, "only the 2 real msgs come out");
+    check(dut->gap_count, 0, "no gap");
+    check(dut->packet_error, 0, "no packet_error");
+}
+
+// a data packet whose tlast lands on the count bytes ended before its msgs
+static void test_truncated_after_header(Vmoldudp_deframer *dut){
+    REQUIRES(dut != nullptr);
+    //
+
+    std::printf("TESTING: packet that says 2 msgs but ends after the header\n");
+    reset(dut);
+
+    uint8_t out[8192];
+    size_t out_len = 0;
+    uint8_t packet[MOLD_HEADER_LEN];
+    build_mold_header(&packet[0], 1000, 2);
+    for (size_t i = 0; i < MOLD_HEADER_LEN; i++){
+        feed_byte(dut, packet[i], i == MOLD_HEADER_LEN-1, out, &out_len);
+    }
+    drain(dut, out, &out_len);
+    check(dut->packet_error, 1, "packet_error");
+
+    // and the next good packet still frames right
+    OrderDelete del;
+    del.stock_locate = 1;
+    del.tracking_num = 1;
+    del.timestamp = 1000;
+    del.order_ref_num = 100;
+    uint8_t itch_d[ORDER_DELETE_LEN];
+    build_order_delete(itch_d, del);
+    feed_packet(dut, 1002, 1, itch_d, ORDER_DELETE_LEN, 1, out, &out_len);
+    drain(dut, out, &out_len);
+    check(out_len, ORDER_DELETE_LEN, "next packet's msg comes out");
+    if (out_len == ORDER_DELETE_LEN){
+        check(std::memcmp(out, itch_d, ORDER_DELETE_LEN) == 0, 1, "next packet's msg intact");
+    }
+}
+
+// a heartbeat with bytes after its header is malformed
+static void test_heartbeat_with_extra(Vmoldudp_deframer *dut){
+    REQUIRES(dut != nullptr);
+    //
+
+    std::printf("TESTING: heartbeat with bytes after the header\n");
+    reset(dut);
+
+    uint8_t out[8192];
+    size_t out_len = 0;
+    uint8_t packet[MOLD_HEADER_LEN + 3];
+    build_mold_header(&packet[0], 1000, 0);
+    packet[MOLD_HEADER_LEN] = 0;
+    packet[MOLD_HEADER_LEN + 1] = 1;
+    packet[MOLD_HEADER_LEN + 2] = 'D';
+    for (size_t i = 0; i < sizeof(packet); i++){
+        feed_byte(dut, packet[i], i == sizeof(packet)-1, out, &out_len);
+    }
+    drain(dut, out, &out_len);
+    check(dut->packet_error, 1, "packet_error");
+}
+
 int main(int argc, char **argv){
     Verilated::commandArgs(argc, argv);
     Vmoldudp_deframer *dut = new Vmoldudp_deframer;
 
     test_single_packet(dut);
     test_gap_detect(dut);
+    test_heartbeat(dut);
+    test_heartbeat_gap(dut);
+    test_end_of_session(dut);
+    test_truncated_after_header(dut);
+    test_heartbeat_with_extra(dut);
 
     std::printf("\n%s (Failures: %d)\n",
                 failures ? "FAILED" : "PASSED", failures);

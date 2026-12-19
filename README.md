@@ -19,6 +19,9 @@ Note: Decision latency, in this case, is measuring from the last byte of the ITC
 Note: The hardware numbers above are from the last bitstream build (`sw/overlay/`), which was before full message coverage, halt gating, and gap handling went in. They get re-measured on the next rebuild. In simulation the decision latency is still 8 cycles.
 
 Overview of the datapath:
+
+![datapath](docs/datapath.png)
+
 ```
 1. DDR4
 2. AXI-DMA (100 MHz)
@@ -59,6 +62,17 @@ The trade signal only fires when everything says it's safe, and anything uncerta
 - A MoldUDP64 sequence gap trips the kill switch, since the lost packets could have held anything for our symbol. Software has to re-arm (bit 2 of the control register says a gap did it).
 - Switching symbols blocks trading until the new symbol's H.
 - A U never publishes the half-done book between its delete and its add.
+
+## State machines
+Every arc is `condition / outputs` (`~` is not), and every arc only moves on a `tvalid & tready` handshake.
+
+![moldudp_deframer FSM](docs/deframer_fsm.png)
+
+![itch_parser FSM](docs/parser_fsm.png)
+
+![order_book FSM](docs/order_book_fsm.png)
+
+`trade_signal` has no FSM: it's combinational compares and a 1-cycle `order_fire` pulse.
 
 ## Multi-symbol sizing
 Which symbols and how many levels go on chip is the strategy's call, so instead of picking one, `tb/replay/tier_sizing.cpp` replays the real day and measures the whole grid: the S busiest symbols, N levels per side on chip, and k spare slots before the deepest level gets evicted to DRAM (hysteresis, so a level near the edge doesn't bounce to DRAM and back on every tick). A few rows (the xczu7ev has ~38 Mb of BRAM + URAM):
@@ -101,6 +115,7 @@ sw/
     run.py                  PYNQ driver, programs the PL and reads counters
     deploy.sh               copies everything the board needs
     overlay/                the .bit and .hwh these numbers came from
+docs/                       datapath and FSM diagrams
 build_logs/
     journal.md              what I tried and why
     bugs.md                 symptom / cause / fix
@@ -111,7 +126,7 @@ build_logs/
 - A real Nasdaq day replayed through the whole RTL one symbol at a time (`tb/replay/replay_rtl.cpp`), checked against the model after every message. VALX, the busiest symbol that fits, matches on all 241,700 of its messages. This is also what found the rescan never looking at the ladder's last slot.
 - Randomized streams checked message by message against `book_model.hpp`, which is a different structure on purpose (sorted maps, no hashing, no capacity limit) so the model and the RTL can't share a bug.
 - Backpressure comes in bursts up to ~1,100 cycles (like a real rescan), because 1-cycle stalls never fill the skid buffer.
-- Edge cases: every field at max and at 0, garbage bytes, reset mid-message, refs 0 and 2^64-1, the lowest and highest legal prices, full buckets, and every U corner case.
+- Edge cases: every field at max and at 0, garbage bytes, reset mid-message, refs 0 and 2^64-1, the lowest and highest legal prices, full buckets, every U corner case, and MoldUDP64 heartbeats / end of session / truncated packets.
 - Mutation testing: I break the RTL on purpose and make sure a test fails for each break.
 - `tier_sizing --check` reruns the on-chip window rules on a plain list of held prices after every message and compares, a fake day where 1 bid bounces in and out pins the moved orders to numbers worked out by hand, and 7 deliberate breaks of the sizing code each fail at least one of those (fake days come from `tb/replay/gen_*_day.py`).
 - SVA assertions on top of that (crossed book, AXI handshake rules, never firing into a halted symbol, ...).

@@ -93,3 +93,8 @@ Linting: `verilator --lint-only -Wall --top-module modulename rtl/msg_pkg.sv rtl
 - In hindsight, I suppose the book state still matched because dropping an added order whose order is later deleted doesn't alter the book, just adds to `miss_count`.
 - I thought SVA would catch this to be honest but the stability assertion was on `m_axis_tvalid` for the skid buffer's output while the drop happened on the input (`fsm_tvalid`).
 - Fix: clear only on `if (fsm_tvalid && fsm_tready)`.
+### bug-16: MoldUDP64 heartbeats would break framing
+- Symptom: none yet, found it while drawing the deframer FSM for the README. READ_COUNT had 1 way out, to READ_LEN, whatever the count was.
+- Cause: a heartbeat is a header with count 0 (sent while the feed is quiet) and end of session is a header with count 0xFFFF, and neither has msgs behind it. The deframer would read the next packet's session bytes as a msg length ('SS' = 21,331 bytes) and pass all of it to the parser as ITCH. The DMA replay files never had heartbeats, so nothing caught it.
+- Fix: count 0 or 0xFFFF goes straight back to READ_SESSION and moves the expected seq by 0. A packet that says it has msgs but ends at its header flags `packet_error` and resyncs on the next packet.
+- 5 new tests, and they failed on the old RTL first: heartbeat between packets, a heartbeat showing a gap, end of session, a truncated header followed by a good packet, and a heartbeat with extra bytes.

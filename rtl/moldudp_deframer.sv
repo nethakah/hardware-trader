@@ -41,6 +41,13 @@ module moldudp_deframer
     logic[63:0] expected_sequence; // prev seq + prev count
     logic first_packet; // suppress the gap check on the first packet (unnecessary/bug)
 
+    // full msg count on the count field's last byte (high byte already in msg_count)
+    // 0 = heartbeat, 0xFFFF = end of session: both are a header with no msgs behind it
+    logic[15:0] count_now;
+    logic header_only;
+    assign count_now = {msg_count[7:0], s_axis_tdata};
+    assign header_only = (count_now == 16'd0) || (count_now == 16'hFFFF);
+
     // stall on our own pending output (dont emulate bug-04)
     assign s_axis_tready = !m_axis_tvalid;
 
@@ -104,11 +111,25 @@ module moldudp_deframer
 
                             // msg_count low byte still on wire this cycle
                             // build full count fom high byte + s_axis_tdata
-                            expected_sequence <= sequence_num + {48'd0, msg_count[7:0], s_axis_tdata};
+                            // a heartbeat's seq is the next msg's seq, so it moves expected by 0 (and 0xFFFF isn't a count)
+                            expected_sequence <= sequence_num + (header_only ? 64'd0 : {48'd0, count_now});
                             packet_count <= packet_count + 32'd1;
                             first_packet <= 1'b0;
 
-                            state <= READ_LEN;
+                            if (header_only) begin
+                                if (!s_axis_tlast) begin
+                                    packet_error <= 1'b1;
+                                end
+                                state <= READ_SESSION;
+                            end
+                            // says it has msgs but the packet ended at the header: drop it and resync on the next one
+                            else if (s_axis_tlast) begin
+                                packet_error <= 1'b1;
+                                state <= READ_SESSION;
+                            end
+                            else begin
+                                state <= READ_LEN;
+                            end
                         end
                         else begin
                             byte_count <= byte_count + 4'd1;

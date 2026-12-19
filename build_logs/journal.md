@@ -423,3 +423,10 @@ source fpga/scripts/create_bd.tcl
 - It costs more where k is big next to N: every symbol at 1 level goes 10.6 -> 36.5 Mb at k=5, since that's 6 levels held instead of 1.
 - k=0 rows match the last run exactly. `--check` reruns the rules on a plain list of held prices after every op, a hand-worked edge case (1 bid bouncing 10 times: 20 / 1 / 0 / 0 moved for k = 0/1/2/5) pins the rules themselves, and 7 deliberate breaks each failed at least one of those.
 - k is a parameter like N and S. First target: top 100, N=25, k=5.
+
+### log-73: Heartbeats and end of session (2026-12-19)
+- Drawing the FSMs turned up bug-16: a MoldUDP64 heartbeat (count 0) or end of session (0xFFFF) would've thrown the deframer off framing for the rest of the session. A live feed sends heartbeats whenever it's quiet, so this had to be fixed before the Ethernet front end.
+- A heartbeat's seq is the seq of the next msg, so it moves the expected seq by 0 but still gets the gap check. That means a heartbeat can be the first thing that shows lost packets, and the kill switch trips on it like any other gap.
+- 0xFFFF isn't a real count, so it doesn't get added to the expected seq (otherwise the next packet looks like a 65,535 msg gap).
+- Only the header has a tlast check that resyncs for now. A real network will also truncate packets mid-msg, so every state resyncing on tlast goes in with the Ethernet front end.
+- The 5 new tests failed on the old RTL, and 4 deliberate breaks of the fix (0xFFFF treated as a count, 0xFFFF added to expected, no resync after a truncated header, no error on a heartbeat with extra bytes) each failed at least one of them.
