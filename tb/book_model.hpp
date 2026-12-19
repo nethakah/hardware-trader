@@ -267,6 +267,42 @@ class BookModel{
             return count;
         }
 
+        // how many levels on 1 side are strictly better than price, capped at max
+        // = the rank this price has (or would have) on its side, 0 = best
+        size_t rank_of(bool is_buy, uint32_t price, size_t max){
+            size_t rank = 0;
+            if (is_buy){
+                for (auto i = bid_levels.rbegin(); i != bid_levels.rend() && i->first > price && rank < max; i++){
+                    rank++;
+                }
+            }
+            else{
+                for (auto i = ask_levels.begin(); i != ask_levels.end() && i->first < price && rank < max; i++){
+                    rank++;
+                }
+            }
+            return rank;
+        }
+
+        // the best max_levels levels of 1 side, best first: price and order count of each
+        // returns how many it filled (fewer if the side is shallower)
+        size_t top_levels(bool is_buy, size_t max_levels, uint32_t *prices, uint32_t *num_orders){
+            size_t k = 0;
+            if (is_buy){
+                for (auto i = bid_levels.rbegin(); i != bid_levels.rend() && k < max_levels; i++, k++){
+                    prices[k] = i->first;
+                    num_orders[k] = i->second.num_orders;
+                }
+            }
+            else{
+                for (auto i = ask_levels.begin(); i != ask_levels.end() && k < max_levels; i++, k++){
+                    prices[k] = i->first;
+                    num_orders[k] = i->second.num_orders;
+                }
+            }
+            return k;
+        }
+
         // most shares ever resting at one price (RTL level total is 32b, so 4294967295 max)
         uint64_t get_peak_level_shares(){
             return peak_level_shares;

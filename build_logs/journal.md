@@ -407,3 +407,11 @@ source fpga/scripts/create_bd.tcl
 - Since the ladder goes in tick order, the next level after the top empties is just the next tick out that has one, so RESCAN became a walk (usually a few cycles instead of ~1,030). It falls back to the full scan only if nothing turns up within 1024 ticks and the walk crossed $1, and a side that loses its last level goes empty right away.
 - VALX (the busiest symbol that fits, 241,700 messages) matched the model after every message for the whole day.
 - AAPL hits a ladder collision 762 messages in. On a collision the RTL still moves the top of book but doesn't publish it, so how the book fails closed when it runs out of room gets decided with the multi-symbol design.
+
+### log-71: Sizing a multi-symbol book (2026-12-01)
+- How many symbols and how many levels go on chip is the strategy's call, not mine, so `tier_sizing` measures the whole grid on the real day instead: the S busiest symbols x N levels per side on chip, everything deeper in DRAM. For each it reports peak on-chip orders, Mb, the % of messages that only touch on-chip levels (fast path), orders moved between chip and DRAM, and DRAM accesses in the busiest ms.
+- 1 symbol (QQQ) is 1.6 Mb for the whole book, so no tiering needed. The top 10 fit with every level (13.4 Mb). The top 100 at 25 levels is 3.9 Mb and 93% fast path. The whole market only fits at 1 level (10.6 Mb, 46%).
+- About half of all messages touch the best level, 10 levels catch ~85% and 25 catch 93-95%. Past that it's a lot of memory for a few %.
+- Most messages isn't biggest book: QQQ is busiest but peaks at 8,847 orders, AMZN at 37,068. Entries already carry stock_locate, so 1 shared order pool works, and giving every symbol the biggest symbol's region is way off once S is big.
+- DRAM per ms is fine (4,075 in the busiest ms at most), but the window edge thrashes: at all symbols x 10 levels, 86M orders move, a third of the day's book messages, because a level gets pushed out and pulled right back. Next is keeping a few spare slots past N before evicting, and measuring how full a 4-way hash pool really gets, since the Mb above assume 100%.
+- Only messages inside the deepest window walk the levels, so `--check` recounts every window the slow way after every message. It caught all 5 bugs I put in on purpose.
