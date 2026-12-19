@@ -1,16 +1,17 @@
 // sizes a multi-symbol tiered book against a real day
 // tiered = only the best N levels per side of the S busiest symbols live on chip, everything deeper lives in DRAM
-// for every (S, N) it measures:
+// for every (S, N, k) it measures:
 // - on-chip orders at the worst moment of the day (1 pool shared by every symbol, and 1 partition per symbol)
 // - on-chip Mb for those orders plus the level slots
 // - fast path %: book messages that only touch levels already on chip
-// - orders moved between chip and DRAM (a window level empties so the next one gets pulled up, or a new level pushes the Nth one out)
+// - orders moved between chip and DRAM (a level gets pushed out past the edge, or pulled back up when the chip runs short)
 // - DRAM accesses in the busiest millisecond (slow path messages + moved orders)
+// k is hysteresis: up to N+k levels stay on chip, so a level near the edge doesn't bounce to DRAM and back on every tick
 // this is the table for the quants: they say which S and N the strategy needs, this says what it costs
 /*
 clang++ -std=c++17 -O2 -Wall -Wextra -o tb/replay/tier_sizing tb/replay/tier_sizing.cpp tb/replay/itch_file_reader.cpp -lz
 ./tb/replay/tier_sizing ~/data/itch/12302019.NASDAQ_ITCH50.gz
---check recounts every window from scratch after every message (slow, for small files)
+--check reruns every window with a plain list of held prices after every op and compares (slow, for small files)
 */
 
 #include "itch_file_reader.hpp"
@@ -30,8 +31,17 @@ static constexpr size_t NUM_LOCATES = 1 << 16; // stock_locate is 16b
 // N: levels per side on chip
 static constexpr size_t N_TIERS[] = {1, 5, 10, 25, 50, 100};
 static constexpr size_t NUM_N = sizeof(N_TIERS) / sizeof(N_TIERS[0]);
-static constexpr size_t NMAX = 100; // the deepest N, a message past it can't touch any window
-static constexpr size_t WHOLE_BOOK = NUM_N; // extra column: every level on chip (what we'd need without tiering)
+static constexpr size_t NMAX = 100;
+
+// k: spare level slots past N, so up to N+k levels stay on chip before the deepest one gets evicted
+static constexpr size_t K_TIERS[] = {0, 1, 2, 5};
+static constexpr size_t NUM_K = sizeof(K_TIERS) / sizeof(K_TIERS[0]);
+static constexpr size_t KMAX = 5;
+
+// 1 config per (N, k), cfg = n*NUM_K + k
+static constexpr size_t NUM_CFG = NUM_N * NUM_K;
+static constexpr size_t WHOLE_BOOK = NUM_CFG; // extra column: every level on chip (what we'd need without tiering)
+static constexpr size_t MAX_HELD = NMAX + KMAX; // most levels any config holds on 1 side, a message past it can't touch any window
 
 // S: symbols on chip, busiest first by book messages (how a strategy would pick its universe)
 static constexpr size_t ALL_SYMBOLS = SIZE_MAX;
@@ -46,29 +56,32 @@ static constexpr double MBIT = 1024.0 * 1024.0; // how Xilinx counts it (xczu7ev
 
 static constexpr uint64_t NS_PER_MS = 1000000; // ITCH timestamps are ns since midnight
 
-// 1 side's on-chip window
+// 1 side's on-chip window, per config
+// the chip always holds the best `held` levels, and held stays between N and N+k once the side is deep enough
 struct Window{
-    int64_t top[NUM_N] = {}; // orders in this side's best N_TIERS[n] levels
-    bool full = false; // the side has at least NMAX levels, so boundary is a real price
-    uint32_t boundary = 0; // price of the NMAX-th best level
+    size_t held[NUM_CFG] = {};
+    int64_t orders[NUM_CFG] = {}; // orders in those levels
+    bool full = false; // the side has at least MAX_HELD levels, so boundary is a real price
+    uint32_t boundary = 0; // price of the MAX_HELD-th best level
 };
 
 struct Symbol{
     BookModel book;
     Window win[2]; // [is_buy]
-    int64_t peak[NUM_N + 1] = {}; // most orders at once in its top N (both sides), last = whole book
+    int64_t peak[NUM_CFG + 1] = {}; // most orders on chip at once (both sides), last = whole book
     size_t first_tier = 0; // smallest S tier this symbol is in
+    std::vector<uint32_t> check_held[2][NUM_CFG]; // --check only: the held prices as a plain list, best first
 };
 
 // totals over the S busiest symbols, 1 per S tier
 struct Tier{
     uint64_t messages = 0;
-    int64_t live[NUM_N + 1] = {}; // on-chip orders right now
-    int64_t peak[NUM_N + 1] = {}; // most at once (1 shared pool)
-    uint64_t slow[NUM_N] = {}; // book messages that touched a level past the window
-    uint64_t moved[NUM_N] = {}; // orders pulled up from DRAM or pushed out to it
-    uint64_t ms_dram[NUM_N] = {}; // DRAM accesses so far in the current ms
-    uint64_t ms_dram_peak[NUM_N] = {};
+    int64_t live[NUM_CFG + 1] = {}; // on-chip orders right now
+    int64_t peak[NUM_CFG + 1] = {}; // most at once (1 shared pool)
+    uint64_t slow[NUM_CFG] = {}; // book messages that touched a level in DRAM
+    uint64_t moved[NUM_CFG] = {}; // orders pulled up from DRAM or pushed out to it
+    uint64_t ms_dram[NUM_CFG] = {}; // DRAM accesses so far in the current ms
+    uint64_t ms_dram_peak[NUM_CFG] = {};
     int64_t live_levels = 0; // whole book only (a window has fixed slots)
     int64_t peak_levels = 0;
 };
@@ -84,9 +97,9 @@ struct Op{
 
 // what 1 message did to its symbol, summed over its ops
 struct MsgEffect{
-    int64_t delta[NUM_N + 1] = {}; // change in on-chip orders
-    uint64_t moved[NUM_N] = {};
-    size_t rank = 0; // deepest level it touched (NMAX = past every window)
+    int64_t delta[NUM_CFG + 1] = {}; // change in on-chip orders
+    uint64_t moved[NUM_CFG] = {};
+    bool slow[NUM_CFG] = {}; // some op touched a level that wasn't on chip
     int64_t level_delta = 0;
 };
 
@@ -100,69 +113,186 @@ static void apply_op(Symbol &sym, const Op &op, MsgEffect &fx){
     fx.delta[WHOLE_BOOK] += op.order_delta;
     fx.level_delta += (int)op.level_created - (int)op.level_removed;
 
-    // past the NMAX-th level nothing in any window moves, so skip the walk (most of a deep book's traffic)
+    // past the MAX_HELD-th level no config holds it and nothing crosses an edge, so skip the walk (most of a deep book's traffic)
     if (w.full && worse(op.price, w.boundary, op.is_buy)){
-        fx.rank = NMAX;
+        for (size_t c = 0; c < NUM_CFG; c++){
+            fx.slow[c] = true;
+        }
         return;
     }
 
-    // same levels as before: only the windows that hold this level change, and only by the order
+    // same levels as before: only the order count of a held level changes
     if (!op.level_created && !op.level_removed){
-        size_t r = sym.book.rank_of(op.is_buy, op.price, NMAX);
-        fx.rank = std::max(fx.rank, r);
-        for (size_t n = 0; n < NUM_N; n++){
-            if (r < N_TIERS[n]){
-                w.top[n] += op.order_delta;
-                fx.delta[n] += op.order_delta;
+        size_t r = sym.book.rank_of(op.is_buy, op.price, MAX_HELD);
+        for (size_t c = 0; c < NUM_CFG; c++){
+            if (r < w.held[c]){
+                w.orders[c] += op.order_delta;
+                fx.delta[c] += op.order_delta;
+            }
+            else{
+                fx.slow[c] = true;
             }
         }
         return;
     }
 
-    // a level came or went, so everything under it shifted 1 rank: recount the windows
-    // NMAX+1 deep so the level just past the deepest window is known (that's the one that crosses the edge)
-    uint32_t prices[NMAX + 1];
-    uint32_t orders[NMAX + 1];
-    size_t k = sym.book.top_levels(op.is_buy, NMAX + 1, prices, orders);
+    // a level came or went: walk MAX_HELD+1 deep so the level just past the deepest window is known too
+    uint32_t prices[MAX_HELD + 1];
+    uint32_t orders[MAX_HELD + 1];
+    int64_t prefix[MAX_HELD + 2]; // prefix[i] = orders in the best i levels
+    size_t k = sym.book.top_levels(op.is_buy, MAX_HELD + 1, prices, orders);
     size_t levels = op.is_buy ? sym.book.bid_level_count() : sym.book.ask_level_count();
+    prefix[0] = 0;
+    for (size_t i = 0; i < k; i++){
+        prefix[i + 1] = prefix[i] + orders[i];
+    }
 
     size_t r = 0;
     while (r < k && worse(op.price, prices[r], op.is_buy)){
         r++;
     }
-    fx.rank = std::max(fx.rank, r);
 
-    int64_t prefix = 0;
-    size_t i = 0;
     for (size_t n = 0; n < NUM_N; n++){
-        size_t N = N_TIERS[n];
-        for (; i < std::min(N, k); i++){
-            prefix += orders[i];
-        }
-        fx.delta[n] += prefix - w.top[n];
-        w.top[n] = prefix;
+        for (size_t kk = 0; kk < NUM_K; kk++){
+            size_t c = n * NUM_K + kk;
+            size_t N = N_TIERS[n];
+            size_t cap = N + K_TIERS[kk];
+            size_t &held = w.held[c];
 
-        if (r < N){
-            // a window level emptied: the next level down gets pulled up from DRAM
-            if (op.level_removed && levels >= N){
-                fx.moved[n] += orders[N - 1];
+            if (op.level_created){
+                // joins the chip if it lands inside what's held, or right behind it while there's a spare slot
+                if (r < held || (r == held && held < cap)){
+                    held++;
+                    // no spare slot left: the deepest held level goes out to DRAM
+                    if (held > cap){
+                        fx.moved[c] += orders[cap];
+                        held = cap;
+                    }
+                }
+                else{
+                    fx.slow[c] = true;
+                }
             }
-            // a new level inside the window: the one it pushed past the edge goes out to DRAM
-            if (op.level_created && levels > N){
-                fx.moved[n] += orders[N];
+            else{
+                if (r < held){
+                    held--;
+                    // only refill once it's under N, that's the hysteresis
+                    while (held < N && held < levels){
+                        fx.moved[c] += orders[held];
+                        held++;
+                    }
+                }
+                else{
+                    fx.slow[c] = true;
+                }
             }
+
+            fx.delta[c] += prefix[held] - w.orders[c];
+            w.orders[c] = prefix[held];
         }
     }
 
-    w.full = (levels >= NMAX);
+    w.full = (levels >= MAX_HELD);
     if (w.full){
-        w.boundary = prices[NMAX - 1];
+        w.boundary = prices[MAX_HELD - 1];
+    }
+}
+
+// --check: the same rules again on a plain list of held prices, using the whole book instead of ranks and counters
+struct CheckEffect{
+    uint64_t moved[NUM_CFG] = {};
+    bool slow[NUM_CFG] = {};
+};
+
+static void check_op(Symbol &sym, const Op &op, CheckEffect &cx){
+    size_t levels = op.is_buy ? sym.book.bid_level_count() : sym.book.ask_level_count();
+    std::vector<uint32_t> prices(levels + 1);
+    std::vector<uint32_t> orders(levels + 1);
+    sym.book.top_levels(op.is_buy, levels, prices.data(), orders.data());
+    auto orders_at = [&](uint32_t price) -> int64_t {
+        return orders[std::find(prices.begin(), prices.begin() + levels, price) - prices.begin()];
+    };
+    auto better = [&](uint32_t a, uint32_t b){
+        return worse(b, a, op.is_buy);
+    };
+    size_t better_than_op = 0;
+    for (size_t i = 0; i < levels; i++){
+        better_than_op += better(prices[i], op.price);
+    }
+
+    for (size_t n = 0; n < NUM_N; n++){
+        for (size_t kk = 0; kk < NUM_K; kk++){
+            size_t c = n * NUM_K + kk;
+            size_t N = N_TIERS[n];
+            size_t cap = N + K_TIERS[kk];
+            std::vector<uint32_t> &held = sym.check_held[op.is_buy][c];
+            auto at = std::find(held.begin(), held.end(), op.price);
+
+            if (op.level_created){
+                bool inside = !held.empty() && better(op.price, held.back());
+                bool right_behind = (better_than_op == held.size());
+                if (inside || (right_behind && held.size() < cap)){
+                    auto pos = std::find_if(held.begin(), held.end(), [&](uint32_t p){ return better(op.price, p); });
+                    held.insert(pos, op.price);
+                    if (held.size() > cap){
+                        cx.moved[c] += orders_at(held.back());
+                        held.pop_back();
+                    }
+                }
+                else{
+                    cx.slow[c] = true;
+                }
+            }
+            else if (op.level_removed){
+                if (at != held.end()){
+                    held.erase(at);
+                    while (held.size() < N && held.size() < levels){
+                        uint32_t next = prices[held.size()]; // best level not held yet
+                        ASSERT(std::find(held.begin(), held.end(), next) == held.end());
+                        cx.moved[c] += orders_at(next);
+                        held.push_back(next);
+                    }
+                }
+                else{
+                    cx.slow[c] = true;
+                }
+            }
+            else if (at == held.end()){
+                cx.slow[c] = true;
+            }
+
+            // what's held is always the best levels in a row, between N and N+k of them, and the counters agree
+            Window &w = sym.win[op.is_buy];
+            ASSERT(held.size() == w.held[c]);
+            ASSERT(held.size() <= cap);
+            ASSERT(held.size() >= std::min(N, levels));
+            int64_t sum = 0;
+            for (size_t i = 0; i < held.size(); i++){
+                ASSERT(held[i] == prices[i]);
+                sum += orders[i];
+            }
+            ASSERT(sum == w.orders[c]);
+        }
+    }
+
+    Window &w = sym.win[op.is_buy];
+    ASSERT(w.full == (levels >= MAX_HELD));
+    if (w.full){
+        ASSERT(w.boundary == prices[MAX_HELD - 1]);
+    }
+}
+
+static void run_op(Symbol &sym, const Op &op, MsgEffect &fx, CheckEffect *cx){
+    apply_op(sym, op, fx);
+    if (cx){
+        check_op(sym, op, *cx);
     }
 }
 
 // applies 1 book-changing message op by op, so each op sees the book right after itself
 // false = its order wasn't in the book, nothing changed (0 of these on a real day)
-static bool apply_msg(Symbol &sym, const std::vector<uint8_t> &msg, MsgEffect &fx){
+// cx = nullptr unless --check
+static bool apply_msg(Symbol &sym, const std::vector<uint8_t> &msg, MsgEffect &fx, CheckEffect *cx){
     BookModel &book = sym.book;
     uint8_t type = msg[0];
     uint64_t ref = read_u64_bigendian(&msg[11]); //@11 (U: the old order)
@@ -172,7 +302,7 @@ static bool apply_msg(Symbol &sym, const std::vector<uint8_t> &msg, MsgEffect &f
         uint32_t price = read_u32_bigendian(&msg[32]); //@32
         bool existed = book.has_level(is_buy, price);
         apply_to_book(book, msg);
-        apply_op(sym, Op{is_buy, price, !existed, false, 1}, fx);
+        run_op(sym, Op{is_buy, price, !existed, false, 1}, fx, cx);
         return true;
     }
 
@@ -189,38 +319,37 @@ static bool apply_msg(Symbol &sym, const std::vector<uint8_t> &msg, MsgEffect &f
         uint32_t shares = read_u32_bigendian(&msg[27]); //@27 new total
         uint32_t new_price = read_u32_bigendian(&msg[31]); //@31
         book.del_order(ref);
-        apply_op(sym, Op{is_buy, price, false, !book.has_level(is_buy, price), -1}, fx);
+        run_op(sym, Op{is_buy, price, false, !book.has_level(is_buy, price), -1}, fx, cx);
         bool existed = book.has_level(is_buy, new_price);
         book.add_order(new_ref, is_buy, new_price, shares);
-        apply_op(sym, Op{is_buy, new_price, !existed, false, 1}, fx);
+        run_op(sym, Op{is_buy, new_price, !existed, false, 1}, fx, cx);
         return true;
     }
 
     // E, C, X, D
     apply_to_book(book, msg);
     bool order_gone = !book.has_order(ref);
-    apply_op(sym, Op{is_buy, price, false, !book.has_level(is_buy, price), order_gone ? -1 : 0}, fx);
+    run_op(sym, Op{is_buy, price, false, !book.has_level(is_buy, price), order_gone ? -1 : 0}, fx, cx);
     return true;
 }
 
 static void account(Symbol &sym, const MsgEffect &fx, std::vector<Tier> &tiers){
-    for (size_t n = 0; n < NUM_N; n++){
-        sym.peak[n] = std::max(sym.peak[n], sym.win[0].top[n] + sym.win[1].top[n]);
+    for (size_t c = 0; c < NUM_CFG; c++){
+        sym.peak[c] = std::max(sym.peak[c], sym.win[0].orders[c] + sym.win[1].orders[c]);
     }
     sym.peak[WHOLE_BOOK] = std::max(sym.peak[WHOLE_BOOK], (int64_t)sym.book.live_orders());
 
     for (size_t s = sym.first_tier; s < NUM_S; s++){
         Tier &t = tiers[s];
         t.messages++;
-        for (size_t n = 0; n <= NUM_N; n++){
-            t.live[n] += fx.delta[n];
-            t.peak[n] = std::max(t.peak[n], t.live[n]);
+        for (size_t c = 0; c <= NUM_CFG; c++){
+            t.live[c] += fx.delta[c];
+            t.peak[c] = std::max(t.peak[c], t.live[c]);
         }
-        for (size_t n = 0; n < NUM_N; n++){
-            bool slow = (fx.rank >= N_TIERS[n]);
-            t.slow[n] += slow;
-            t.moved[n] += fx.moved[n];
-            t.ms_dram[n] += slow + fx.moved[n];
+        for (size_t c = 0; c < NUM_CFG; c++){
+            t.slow[c] += fx.slow[c];
+            t.moved[c] += fx.moved[c];
+            t.ms_dram[c] += fx.slow[c] + fx.moved[c];
         }
         t.live_levels += fx.level_delta;
         t.peak_levels = std::max(t.peak_levels, t.live_levels);
@@ -229,65 +358,9 @@ static void account(Symbol &sym, const MsgEffect &fx, std::vector<Tier> &tiers){
 
 static void close_ms(std::vector<Tier> &tiers){
     for (Tier &t : tiers){
-        for (size_t n = 0; n < NUM_N; n++){
-            t.ms_dram_peak[n] = std::max(t.ms_dram_peak[n], t.ms_dram[n]);
-            t.ms_dram[n] = 0;
-        }
-    }
-}
-
-// --check: the slow way, to prove the incremental windows right
-// best NMAX+1 levels of both sides, taken before and after a message
-struct Snapshot{
-    uint32_t prices[2][NMAX + 1];
-    uint32_t orders[2][NMAX + 1];
-    size_t k[2];
-};
-
-static void take_snapshot(BookModel &book, Snapshot &s){
-    for (int b = 0; b < 2; b++){
-        s.k[b] = book.top_levels(b, NMAX + 1, s.prices[b], s.orders[b]);
-    }
-}
-
-static bool has_price(const uint32_t *prices, size_t count, uint32_t price){
-    return std::find(prices, prices + count, price) != prices + count;
-}
-
-// orders in levels that are in a's best N but not b's best N, while still in b's book
-// (a level missing from b entirely was the one the message created or removed, so it never crossed the edge)
-static uint64_t crossed(const Snapshot &a, const Snapshot &b, int side, size_t N){
-    uint64_t moved = 0;
-    for (size_t i = 0; i < std::min(N, a.k[side]); i++){
-        uint32_t p = a.prices[side][i];
-        if (!has_price(b.prices[side], std::min(N, b.k[side]), p) && has_price(b.prices[side], b.k[side], p)){
-            moved += a.orders[side][i];
-        }
-    }
-    return moved;
-}
-
-static void check_windows(Symbol &sym, const MsgEffect &fx, const Snapshot &before, bool is_replace){
-    Snapshot after;
-    take_snapshot(sym.book, after);
-
-    for (size_t n = 0; n < NUM_N; n++){
-        ASSERT((int64_t)sym.book.orders_in_top_levels(N_TIERS[n]) == sym.win[0].top[n] + sym.win[1].top[n]);
-
-        // a U is 2 ops and its delete can bounce a level out and back in, so before/after only adds up for 1 op
-        if (!is_replace){
-            uint64_t moved = 0;
-            for (int b = 0; b < 2; b++){
-                moved += crossed(after, before, b, N_TIERS[n]) + crossed(before, after, b, N_TIERS[n]);
-            }
-            ASSERT(fx.moved[n] == moved);
-        }
-    }
-    for (int b = 0; b < 2; b++){
-        size_t levels = b ? sym.book.bid_level_count() : sym.book.ask_level_count();
-        ASSERT(sym.win[b].full == (levels >= NMAX));
-        if (sym.win[b].full){
-            ASSERT(sym.win[b].boundary == after.prices[b][NMAX - 1]);
+        for (size_t c = 0; c < NUM_CFG; c++){
+            t.ms_dram_peak[c] = std::max(t.ms_dram_peak[c], t.ms_dram[c]);
+            t.ms_dram[c] = 0;
         }
     }
 }
@@ -364,17 +437,17 @@ int main(int argc, char **argv){
             }
 
             Symbol &sym = *syms[locate];
-            Snapshot before;
-            if (check){
-                take_snapshot(sym.book, before);
-            }
             MsgEffect fx;
-            if (!apply_msg(sym, msg, fx)){
+            CheckEffect cx;
+            if (!apply_msg(sym, msg, fx, check ? &cx : nullptr)){
                 continue;
             }
             account(sym, fx, tiers);
             if (check){
-                check_windows(sym, fx, before, msg[0] == 'U');
+                for (size_t c = 0; c < NUM_CFG; c++){
+                    ASSERT(fx.moved[c] == cx.moved[c]);
+                    ASSERT(fx.slow[c] == cx.slow[c]);
+                }
             }
         }
         close_ms(tiers);
@@ -398,7 +471,7 @@ int main(int argc, char **argv){
             (unsigned long long)book_msgs[last], 100.0 * tiers[s].messages / tiers[NUM_S - 1].messages);
     }
 
-    std::printf("\nS N orders_shared orders_partitioned orders_uniform on_chip_Mb fast_path_pct moved_orders busiest_ms_dram\n");
+    std::printf("\nS N k orders_shared orders_partitioned orders_uniform on_chip_Mb fast_path_pct moved_orders busiest_ms_dram\n");
     for (size_t s = 0; s < NUM_S; s++){
         const Tier &t = tiers[s];
         size_t count = std::min(S_TIERS[s], ranked.size());
@@ -406,31 +479,33 @@ int main(int argc, char **argv){
             continue;
         }
 
-        for (size_t n = 0; n <= NUM_N; n++){
+        for (size_t c = 0; c <= NUM_CFG; c++){
             // partitioned = each symbol gets its own region sized to its own peak (known from a past day)
             // uniform = every symbol gets a region the size of the biggest one (simplest addressing)
             int64_t partitioned = 0;
             int64_t biggest = 0;
             for (size_t r = 0; r < count; r++){
-                partitioned += syms[ranked[r]]->peak[n];
-                biggest = std::max(biggest, syms[ranked[r]]->peak[n]);
+                partitioned += syms[ranked[r]]->peak[c];
+                biggest = std::max(biggest, syms[ranked[r]]->peak[c]);
             }
             int64_t uniform = biggest * (int64_t)count;
 
-            if (n == WHOLE_BOOK){
-                double mb = (t.peak[n] * ORDER_BITS + t.peak_levels * LEVEL_BITS) / MBIT;
-                std::printf("%zu all %lld %lld %lld %.2f 100.00 0 0\n", count, (long long)t.peak[n],
+            if (c == WHOLE_BOOK){
+                double mb = (t.peak[c] * ORDER_BITS + t.peak_levels * LEVEL_BITS) / MBIT;
+                std::printf("%zu all - %lld %lld %lld %.2f 100.00 0 0\n", count, (long long)t.peak[c],
                     (long long)partitioned, (long long)uniform, mb);
                 continue;
             }
 
-            // a window is fixed slots: 2 sides x N levels per symbol
-            uint64_t level_slots = (uint64_t)count * 2 * N_TIERS[n];
-            double mb = (t.peak[n] * ORDER_BITS + level_slots * LEVEL_BITS) / MBIT;
-            double fast = 100.0 * (1.0 - (double)t.slow[n] / t.messages);
-            std::printf("%zu %zu %lld %lld %lld %.2f %.2f %llu %llu\n", count, N_TIERS[n], (long long)t.peak[n],
-                (long long)partitioned, (long long)uniform, mb, fast, (unsigned long long)t.moved[n],
-                (unsigned long long)t.ms_dram_peak[n]);
+            // a window is fixed slots: 2 sides x (N+k) levels per symbol
+            size_t N = N_TIERS[c / NUM_K];
+            size_t k = K_TIERS[c % NUM_K];
+            uint64_t level_slots = (uint64_t)count * 2 * (N + k);
+            double mb = (t.peak[c] * ORDER_BITS + level_slots * LEVEL_BITS) / MBIT;
+            double fast = 100.0 * (1.0 - (double)t.slow[c] / t.messages);
+            std::printf("%zu %zu %zu %lld %lld %lld %.2f %.2f %llu %llu\n", count, N, k, (long long)t.peak[c],
+                (long long)partitioned, (long long)uniform, mb, fast, (unsigned long long)t.moved[c],
+                (unsigned long long)t.ms_dram_peak[c]);
         }
     }
 

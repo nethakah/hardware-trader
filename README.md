@@ -34,7 +34,7 @@ The on-chip order book here is 3 levels of LUTRAM (see /build_logs/ to see how I
 - L1 is best bid and ask.
 - Buckets are 640 bits.
 
-Note: This is a model for a single ticker symbol; the book filters for one configured `stock_locate` and drops the rest. A real Nasdaq day (8,906 symbols) peaks at 1.9M live orders across the whole market (~279 Mb), and the xczu7ev only has ~38 Mb of BRAM + URAM, so every full book on chip doesn't fit. The plan for multi-symbol is to keep only the orders in the top 10 levels on chip (158 to 474 orders even for the busiest symbols) and the rest in DRAM (see log-64).
+Note: This is a model for a single ticker symbol; the book filters for one configured `stock_locate` and drops the rest. A real Nasdaq day (8,906 symbols) peaks at 1.9M live orders across the whole market (~279 Mb), and the xczu7ev only has ~38 Mb of BRAM + URAM, so every full book on chip doesn't fit. The plan for multi-symbol is to keep only the best few levels of each symbol on chip and the rest in DRAM, sized against the real day below.
 
 ## ITCH 5.0 coverage
 All 23 message types have their lengths in the parser, since even a message that gets dropped has to be walked to stay aligned with the next one.
@@ -60,6 +60,21 @@ The trade signal only fires when everything says it's safe, and anything uncerta
 - Switching symbols blocks trading until the new symbol's H.
 - A U never publishes the half-done book between its delete and its add.
 
+## Multi-symbol sizing
+Which symbols and how many levels go on chip is the strategy's call, so instead of picking one, `tb/replay/tier_sizing.cpp` replays the real day and measures the whole grid: the S busiest symbols, N levels per side on chip, and k spare slots before the deepest level gets evicted to DRAM (hysteresis, so a level near the edge doesn't bounce to DRAM and back on every tick). A few rows (the xczu7ev has ~38 Mb of BRAM + URAM):
+
+| Symbols | Levels on chip | On-chip Mb | Messages that never touch DRAM | Orders moved to/from DRAM (day) |
+| :-- | :-- | :-- | :-- | :-- |
+| 1 (QQQ) | all | 1.6 | 100% | 0 |
+| 10 | all | 13.4 | 100% | 0 |
+| 100 | 25 + 5 spare | 4.2 | 93.9% | 0.77M |
+| 1,000 | 10 + 5 spare | 19.7 | 90.5% | 2.6M |
+| 8,892 (all) | 1 | 10.6 | 45.5% | 64M |
+
+- About half of all messages touch the best level, 10 levels catch ~85% and 25 catch 93-95%.
+- With no spare slots, the top 100 at 25 levels moves 12.7M orders a day because levels bounce across the edge. 5 spare slots cut that 16x for +0.25 Mb.
+- The Mb assume the order pool is 100% full. How full a hashed pool really gets before it overflows is next.
+
 ## Layout
 ```
 rtl/
@@ -76,7 +91,7 @@ tb/
     book_model.hpp          golden reference model of the book (all 7 book types)
     itch_messages.hpp       message builders, shared with sw/
     tb_*.cpp                one Verilator testbench per module, tb_top.cpp is end to end
-    replay/                 streams a real Nasdaq day file through the reference model
+    replay/                 a real Nasdaq day through the model and the RTL, multi-symbol sizing, fake-day generators
 fpga/
     constraints/            OOC constraints and the block design CDC file
     scripts/                package_ip.tcl, create_bd.tcl, synth, impl
@@ -98,6 +113,7 @@ build_logs/
 - Backpressure comes in bursts up to ~1,100 cycles (like a real rescan), because 1-cycle stalls never fill the skid buffer.
 - Edge cases: every field at max and at 0, garbage bytes, reset mid-message, refs 0 and 2^64-1, the lowest and highest legal prices, full buckets, and every U corner case.
 - Mutation testing: I break the RTL on purpose and make sure a test fails for each break.
+- `tier_sizing --check` reruns the on-chip window rules on a plain list of held prices after every message and compares, a fake day where 1 bid bounces in and out pins the moved orders to numbers worked out by hand, and 7 deliberate breaks of the sizing code each fail at least one of those (fake days come from `tb/replay/gen_*_day.py`).
 - SVA assertions on top of that (crossed book, AXI handshake rules, never firing into a halted symbol, ...).
 
 ## Quickstart
@@ -118,6 +134,13 @@ build_logs/
 
     rm -rf obj_dir && verilator --cc --exe --build -j 0 --assert +define+SIM --public-flat-rw --top-module top rtl/msg_pkg.sv rtl/skid_buffer.sv rtl/async_fifo.sv rtl/moldudp_deframer.sv rtl/itch_parser.sv rtl/order_book.sv rtl/trade_signal.sv rtl/top_csr.sv rtl/top.sv tb/replay/replay_rtl.cpp tb/replay/itch_file_reader.cpp -LDFLAGS -lz -o replay_rtl
     ./obj_dir/replay_rtl <day>.NASDAQ_ITCH50.gz <TICKER>
+```
+   Multi-symbol sizing over the real day (~8 min), and its self-check on a fake day:
+```
+    clang++ -std=c++17 -O2 -Wall -Wextra -o tb/replay/tier_sizing tb/replay/tier_sizing.cpp tb/replay/itch_file_reader.cpp -lz
+    ./tb/replay/tier_sizing <day>.NASDAQ_ITCH50.gz
+
+    python3 tb/replay/gen_edge_day.py edge.gz && ./tb/replay/tier_sizing edge.gz --check
 ```
 4. Out-of-context synth and impl:
 ```
@@ -151,6 +174,7 @@ build_logs/
 - [x] Running on ZCU104 over AXI-DMA
 - [x] Replay a real Nasdaq day through the RTL in Verilator
 - [ ] L3 into URAM and a bigger ladder (a real day peaks at 37,068 orders and 4,227 levels a side in one symbol)
+- [x] Multi-symbol sizing on a real day (symbols x levels x spare slots vs on-chip memory and DRAM traffic)
 - [ ] Multi-symbol (top of book on chip, the rest in DRAM)
 - [ ] ASIC flow with Genus/Innovus to find PPA in SRAM instead of LUTRAM
 - [ ] Scatter-gather DMA for a real throughput number

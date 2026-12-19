@@ -415,3 +415,11 @@ source fpga/scripts/create_bd.tcl
 - Most messages isn't biggest book: QQQ is busiest but peaks at 8,847 orders, AMZN at 37,068. Entries already carry stock_locate, so 1 shared order pool works, and giving every symbol the biggest symbol's region is way off once S is big.
 - DRAM per ms is fine (4,075 in the busiest ms at most), but the window edge thrashes: at all symbols x 10 levels, 86M orders move, a third of the day's book messages, because a level gets pushed out and pulled right back. Next is keeping a few spare slots past N before evicting, and measuring how full a 4-way hash pool really gets, since the Mb above assume 100%.
 - Only messages inside the deepest window walk the levels, so `--check` recounts every window the slow way after every message. It caught all 5 bugs I put in on purpose.
+
+### log-72: Hysteresis on the window edge (2026-12-19)
+- At k=0 the chip holds exactly the best N levels, so a new best level pushes level N out to DRAM and the next level that empties pulls it right back. Now the chip holds between N and N+k: a new level only evicts once N+k are held, and it only refills once fewer than N are held.
+- Real day, top 100 symbols at 25 levels: moved orders go 12.7M -> 4.0M (k=1) -> 2.2M (k=2) -> 0.77M (k=5), for 3.90 -> 4.15 Mb. Fast path goes up too (93.2 -> 93.9%) since there are never fewer than N held.
+- The bouncing comes from the edge rule, not the depth: 100 symbols at 50 levels with k=0 still moves 16.4M.
+- It costs more where k is big next to N: every symbol at 1 level goes 10.6 -> 36.5 Mb at k=5, since that's 6 levels held instead of 1.
+- k=0 rows match the last run exactly. `--check` reruns the rules on a plain list of held prices after every op, a hand-worked edge case (1 bid bouncing 10 times: 20 / 1 / 0 / 0 moved for k = 0/1/2/5) pins the rules themselves, and 7 deliberate breaks each failed at least one of those.
+- k is a parameter like N and S. First target: top 100, N=25, k=5.
