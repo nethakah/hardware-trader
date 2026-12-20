@@ -24,13 +24,37 @@ Anything uncertain counts as a no:
 - It already fired. Every fire disarms until software re-arms, until there's a real risk gate.
 
 ## State machines
-Each arc is condition / outputs, and only moves on a tvalid & tready handshake.
+Each arc is `condition /` with the outputs under it, in the RTL's own signal names. Anything shortened is defined in the notes under each diagram.
 
 ![moldudp_deframer FSM](docs/deframer_fsm.png)
 
+- tdata, tvalid, tready, tlast = the s_axis_ input (1 packet byte). Every arc needs tvalid & tready. An arc that doesn't mention tlast also needs !tlast, and a tlast with no arc for it is the dashed arc (the packet ended where it can't).
+- Every byte also: READ_SEQUENCE shifts it into sequence_num, READ_COUNT into msg_count, READ_LEN into curr_msg_len. PASS_DATA sends it to the parser when skip_msgs == 0, with m_axis_tlast = curr_msg_len == 1 | tlast.
+- Every exit from READ_COUNT at byte_count == 1 also does packet_count++. packet_end = sequence_num + the msg count. len_now = the full msg length on the length field's last byte.
+- behind = !first_packet & sequence_num < expected_sequence (a repeat or a late packet). header_only = msg count 0 (heartbeat) or 0xFFFF (end of session).
+- old = behind & (header_only | packet_end <= expected_sequence), so nothing in the packet is new. (Named here for space, not an RTL signal.)
+- gap check = if !first_packet & sequence_num != expected_sequence: a gap_detected pulse (disarms) and gap_count += the msgs missed. Then expected_sequence = packet_end.
+- frame_error = packet_error and a frame_error pulse (disarms). skip_msgs = msgs at the front of a late packet that were already applied (read past, not sent on).
+
 ![itch_parser FSM](docs/parser_fsm.png)
 
+- tdata, tvalid, tready, tlast = the s_axis_ input from the deframer. Every arc needs tvalid & tready (tready = !fsm_tvalid | fsm_tready, so a full skid buffer stalls the parser).
+- tlast = the last byte of 1 msg (from MoldUDP's length field). A msg only goes to the book when its ITCH length and tlast land on the same byte.
+- msg_length(type) = that type's ITCH 5.0 length, 0 if it isn't a real type. READ_TYPE also latches msg_type = decode_type(tdata), which is MSG_NONE for types the book doesn't use.
+- Every READ_BODY byte gets written into the msg field at byte_index. On the last byte the msg also keeps its arrival stamps from tuser.
+- msg_error = a msg_error pulse (disarms) and msg_error_count++.
+
 ![order_book FSM](docs/order_book_fsm.png)
+
+- msg = s_axis_tdata (the msg_t from the parser). accept = s_axis_tvalid & s_axis_tready & msg.stock_locate == cfg_stock_locate, a msg for our symbol (s_axis_tready = IDLE & !book_clearing). Every state but IDLE moves every cycle.
+- MSG_ADD, MSG_RPL, etc. in a condition = curr_msg.msg_type is that type (msg.msg_type out of IDLE). ref, price = the msg's order_ref_num and price. hash = hash_order_ref.
+- ladder = bid_levels or ask_levels, by the order's side. match_found = the ref matched 1 of the bucket's 4 entries (all compared at once). write L3 + L2 = the bucket and the price level.
+- top_leaving = this E/D/X/U empties the top level and its side has more levels, so the new top isn't known yet (UPDATE doesn't publish, WALK finds it).
+- walk_done = walk_found | (walk_count == 1023 & !walk_crossed_dollar). (Named here for space, not an RTL signal.) A walk that never crossed $1 saw every slot once, so the best level it saw is the top.
+- The diamond is a choice point: WALK and RESCAN both end there, and it goes back to READ_BUCKET when a U's add half is still to do (rpl_pending).
+- A U runs twice: its delete half, then UPDATE turns curr_msg into the add half (new_order_ref_num, same side) and goes back to READ_BUCKET (through WALK first if the delete emptied the top). book_valid waits for the add half.
+- UPDATE also does overflow_count++ (no free slot for an add) or level_collision_count++ (the ladder slot holds another price). Either one drops book_ok and skips book_valid, unless it's a U's add half.
+- The dashed arc also zeroes the level counts, rpl_pending, trading_state and nasdaq_op_halted, so the new symbol waits for its own H.
 
 ## Testing
 - A Verilator testbench per module, plus one end to end from raw packets to a fired order.
