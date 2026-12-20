@@ -1083,6 +1083,74 @@ static void test_one_shot_end2end(){
     delete dut;
 }
 
+// the race: armed to sell into a 123.00 bid, and someone else's execution takes that whole level first
+// the book used to publish once with the old top before WALK found the new one, and that's enough to fire
+static void test_no_fire_on_emptied_top(){
+    std::printf("TEST11: no fire on a top level that just emptied (the book publishes the new top, not the old one)\n");
+    Vtop *dut = fresh_dut();
+
+    preload(dut, false, false, 1230000, 100, 1000, 50); // sell 100 if the bid is 123.00 or better, not armed yet
+    push_trading_state(dut, 1, 'T');
+
+    OrderAdd bid;
+    bid.stock_locate = 1;
+    bid.tracking_num = 1;
+    bid.timestamp = 1000;
+    bid.order_ref_num = 100;
+    bid.is_buy = true;
+    bid.shares = 500;
+    bid.stock = "AAPL";
+    bid.price = 1230000;
+
+    OrderAdd ask = bid;
+    ask.is_buy = false;
+    ask.order_ref_num = 200;
+    ask.shares = 300;
+    ask.price = 1230500;
+
+    OrderExecuted exc;
+    exc.stock_locate = 1;
+    exc.tracking_num = 2;
+    exc.timestamp = 2000;
+    exc.order_ref_num = 100;
+    exc.shares = 500;
+    exc.match_num = 1;
+
+    uint8_t a_msg[ORDER_ADD_LEN];
+    uint8_t e_msg[ORDER_EXECUTED_LEN];
+    uint8_t packet[256];
+    size_t n;
+
+    // seq 2: bids at 123.00 and 122.95, an ask at 123.05
+    n = MOLD_HEADER_LEN;
+    build_order_add(a_msg, bid);
+    n += build_mold_msg(&packet[n], a_msg, ORDER_ADD_LEN);
+    bid.order_ref_num = 101;
+    bid.shares = 400;
+    bid.price = 1229500;
+    build_order_add(a_msg, bid);
+    n += build_mold_msg(&packet[n], a_msg, ORDER_ADD_LEN);
+    build_order_add(a_msg, ask);
+    n += build_mold_msg(&packet[n], a_msg, ORDER_ADD_LEN);
+    build_mold_header(&packet[0], 2, 3);
+    push_packet(dut, packet, n);
+    check(dut->fire_count, 0, "not armed");
+
+    axi_write(dut, REG_CONTROL, 0x1); // armed, sell
+
+    // seq 5: the whole 123.00 bid gets executed
+    n = MOLD_HEADER_LEN;
+    build_order_executed(e_msg, exc);
+    n += build_mold_msg(&packet[n], e_msg, ORDER_EXECUTED_LEN);
+    build_mold_header(&packet[0], 5, 1);
+    push_packet(dut, packet, n);
+    check(axi_read(dut, REG_BEST_BID_PRICE), 1229500, "best bid is 122.95 now");
+    check(dut->fire_count, 0, "no fire into the bid that's already gone");
+
+    dut->final();
+    delete dut;
+}
+
 int main(int argc, char **argv){
     Verilated::commandArgs(argc, argv);
 
@@ -1096,6 +1164,7 @@ int main(int argc, char **argv){
     test_gap_trips_kill_switch();
     test_book_not_ok_never_fires();
     test_one_shot_end2end();
+    test_no_fire_on_emptied_top();
 
     std::printf("\n%s (Failures: %d)\n",
                 failures ? "FAILED" : "PASSED", failures);

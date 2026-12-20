@@ -116,3 +116,9 @@ Linting: `verilator --lint-only -Wall --top-module modulename rtl/msg_pkg.sv rtl
 - Fix: one-shot. A fire disarms in top_csr (bit 3 of the control register says a fire did it) and software re-arms, same path as a gap. The CSR's disarm lands a cycle after the fire, so trade_signal also blocks a fire right behind a fire. A fire in the same cycle as a re-arm still disarms.
 - New tests failed on the old RTL first: 2 back to back updates (the old RTL tripped the `order_fire held for >1 cycle` SVA), the CSR disarm / bit / re-arm / same-cycle cases, and end to end (2 unrelated bids after a fire sent 2 more orders on the old RTL). TEST7 re-arms after its first fire now.
 - 5 deliberate breaks each failed at least one test.
+
+### bug-20: The book published the old top for a cycle when the top level emptied
+- Symptom: none in the tests, caught the moment a new SVA went in ("every published top is a real level in L2"). It failed on TEST6, a plain full execute of the top bid.
+- Cause: when an E/D/X empties the top level and the side has more, UPDATE pulsed `book_valid` before WALK found the new top, so for 1 cycle the published top was the level that just left (with its old shares). trade_signal acts on every pulse. The real race: armed to sell into a 123.00 bid, someone else's execution takes the whole level, and we fire into a bid that's already gone. Tests checked the top after the msg finished, never what got published in between.
+- Fix: UPDATE doesn't publish when the top level is leaving and the side has more (`top_leaving`). WALK / RESCAN publish once with the new top. A side losing its last level still publishes right away, since empty is known.
+- New tests failed on the old RTL first: 1 publish per msg when the top bid / top ask empties, including one far enough out to fall back to RESCAN (the old RTL published twice), and end to end the sell into the emptied 123.00 bid (the old RTL fired).

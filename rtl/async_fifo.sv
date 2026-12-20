@@ -152,6 +152,34 @@ module async_fifo #(
             @(posedge r_clk) disable iff (!r_rst_n)
             (empty && r_enbl) |-> !do_read
         ) else $error("read while empty");
+
+        // a gray pointer only ever moves 1 bit per clock, or the sync on the other side could catch a mix of 2 values
+        assert property(
+            @(posedge w_clk) disable iff (!w_rst_n)
+            $countones(w_ptr_gray ^ $past(w_ptr_gray)) <= 1
+        ) else $error("write gray pointer moved more than 1 bit in a clock");
+        assert property(
+            @(posedge r_clk) disable iff (!r_rst_n)
+            $countones(r_ptr_gray ^ $past(r_ptr_gray)) <= 1
+        ) else $error("read gray pointer moved more than 1 bit in a clock");
+        assert property(
+            @(posedge w_clk) disable iff (!w_rst_n)
+            w_ptr_gray == ((w_ptr_bnry >> 1) ^ w_ptr_bnry)
+        ) else $error("write gray pointer isn't the gray code of the binary one");
+        assert property(
+            @(posedge r_clk) disable iff (!r_rst_n)
+            r_ptr_gray == ((r_ptr_bnry >> 1) ^ r_ptr_bnry)
+        ) else $error("read gray pointer isn't the gray code of the binary one");
+        // sim only (reads the other domain's pointer directly): never more than DEPTH entries in flight
+        assert property(
+            @(posedge w_clk) disable iff (!w_rst_n || !r_rst_n)
+            (ADDR_WIDTH+1)'(w_ptr_bnry - r_ptr_bnry) <= (ADDR_WIDTH+1)'(DEPTH)
+        ) else $error("FIFO holds more than DEPTH entries");
+        // first word fall through: the head stays put until it's read
+        assert property(
+            @(posedge r_clk) disable iff (!r_rst_n)
+            (!empty && !r_enbl) |=> $stable(r_data)
+        ) else $error("FIFO head changed without a read");
     `endif
 
 endmodule

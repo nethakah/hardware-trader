@@ -252,6 +252,15 @@ module itch_parser
             @(posedge clk) disable iff (!rst_n)
             (m_axis_tvalid) |=> (m_axis_tdata.msg_type != MSG_NONE)
         ) else $error("message with no recognized type");
+        // the handoff into the skid buffer follows the same AXI rule as the output (bug-15 dropped msgs right here)
+        assert property(
+            @(posedge clk) disable iff (!rst_n)
+            (fsm_tvalid && !fsm_tready) |=> (fsm_tvalid && $stable(fsm_tdata))
+        ) else $error("dropped or changed a msg before the skid buffer took it");
+        assert property(
+            @(posedge clk) disable iff (!rst_n)
+            (state == READ_BODY) |-> ((curr_len != 6'd0) && (byte_index < curr_len))
+        ) else $error("walking a msg body past its length");
     `endif
 
 endmodule

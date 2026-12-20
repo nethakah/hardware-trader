@@ -183,6 +183,12 @@ end
         (fire_count != $past(fire_count)) |-> order_fire
     )
     else $error("fire_count incremented without a fire");
+    // every fire had all its conditions true on the update that triggered it
+    assert property(
+        @(posedge clk) disable iff (!rst_n)
+        order_fire |-> $past(price_ok && size_ok && spread_ok)
+    )
+    else $error("fired with a price, size or spread condition false");
 `endif
 
 endmodule

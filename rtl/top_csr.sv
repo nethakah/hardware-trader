@@ -324,6 +324,28 @@ module top_csr #(
         @(posedge clk) disable iff (!rst_n)
         order_fire |=> !cfg_armed
     ) else $error("a fire didn't disarm");
+    // config only changes when software writes it (armed can also drop on a gap or a fire)
+    assert property(
+        @(posedge clk) disable iff (!rst_n)
+        $rose(cfg_armed) |-> $past(write_commit && aw_index == REG_CONTROL && w_data[0])
+    ) else $error("armed by something other than a control write");
+    assert property(
+        @(posedge clk) disable iff (!rst_n)
+        ($stable(cfg_trigger_price) || $past(write_commit && aw_index == REG_TRIGGER_PRICE))
+        && ($stable(cfg_order_shares) || $past(write_commit && aw_index == REG_ORDER_SHARES))
+        && ($stable(cfg_spread_max) || $past(write_commit && aw_index == REG_SPREAD_MAX))
+        && ($stable(cfg_size_min) || $past(write_commit && aw_index == REG_SIZE_MIN))
+        && ($stable(cfg_stock_locate) || $past(write_commit && aw_index == REG_STOCK_LOCATE))
+        && ($stable(cfg_side) || $past(write_commit && aw_index == REG_CONTROL))
+    ) else $error("a cfg register changed without a write to it");
+    assert property(
+        @(posedge clk) disable iff (!rst_n)
+        $rose(s_axi_bvalid) |-> $past(write_commit)
+    ) else $error("write response without both address and data");
+    assert property(
+        @(posedge clk) disable iff (!rst_n)
+        $rose(s_axi_rvalid) |-> $past(s_axi_arvalid && s_axi_arready)
+    ) else $error("read data without a read address");
 `endif
 
 endmodule

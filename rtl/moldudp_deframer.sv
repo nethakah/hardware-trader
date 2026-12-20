@@ -196,6 +196,27 @@ module moldudp_deframer
             @(posedge clk) disable iff (!rst_n)
             gap_count >= $past(gap_count)
         ) else $error("gap_count decremented");
+        // byte_count never runs past the field it's counting
+        assert property(
+            @(posedge clk) disable iff (!rst_n)
+            (state != READ_SESSION || byte_count <= 4'd9)
+            && (state != READ_SEQUENCE || byte_count <= 4'd7)
+            && (!(state == READ_COUNT || state == READ_LEN) || byte_count <= 4'd1)
+            && (state != PASS_DATA || byte_count == 4'd0)
+        ) else $error("byte_count ran past its field");
+        assert property(
+            @(posedge clk) disable iff (!rst_n)
+            (m_axis_tvalid && !m_axis_tready) |=> $stable(m_axis_tdata)
+        ) else $error("AXI error (tdata changed while an offer was pending)");
+        // 1 packet counted per header, and only at the end of the count field
+        assert property(
+            @(posedge clk) disable iff (!rst_n)
+            (packet_count != $past(packet_count)) |-> ((packet_count == $past(packet_count) + 32'd1) && ($past(state) == READ_COUNT))
+        ) else $error("packet_count moved by more than 1 or outside READ_COUNT");
+        assert property(
+            @(posedge clk) disable iff (!rst_n)
+            gap_detected |-> (($past(state) == READ_COUNT) && (gap_count != $past(gap_count)))
+        ) else $error("gap pulse without a header or without gap_count moving");
     `endif
 
 endmodule

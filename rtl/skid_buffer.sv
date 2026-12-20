@@ -86,6 +86,14 @@ module skid_buffer #(
             @(posedge clk) disable iff (!rst_n)
             (occupancy == SLOTS0) |-> !m_tvalid
         ) else $error("offered data while empty");
+        assert property(
+            @(posedge clk) disable iff (!rst_n)
+            (m_tvalid && !m_tready) |=> (m_tvalid && $stable(m_tdata))
+        ) else $error("output changed while it was waiting to be taken");
+        assert property(
+            @(posedge clk) disable iff (!rst_n)
+            occupancy != 2'd3
+        ) else $error("occupancy isn't 0, 1 or 2");
     `endif
 
 endmodule

@@ -376,4 +376,26 @@ module top
         .spread(spread),
         .fire_count(fire_count)
     );
+
+    `ifdef SIM
+        // one-shot end to end: after a fire, nothing fires again until software re-arms
+        logic sva_fired_since_arm;
+        always_ff @(posedge core_clk) begin
+            if (!core_rst_n || $rose(cfg_armed)) begin
+                sva_fired_since_arm <= '0;
+            end
+            else if (order_fire) begin
+                sva_fired_since_arm <= 1'b1;
+            end
+        end
+        assert property(
+            @(posedge core_clk) disable iff (!core_rst_n)
+            order_fire |-> !sva_fired_since_arm
+        ) else $error("fired twice on 1 arm");
+        // the FIFO adapter only reads what's there
+        assert property(
+            @(posedge core_clk) disable iff (!core_rst_n)
+            fifo_read |-> !fifo_empty
+        ) else $error("read an empty FIFO");
+    `endif
 endmodule

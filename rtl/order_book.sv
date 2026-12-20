@@ -97,6 +97,13 @@ module order_book
     logic level_match;
     assign level_match = level_data.valid && (level_data.price == curr_price);
 
+    // the top level is leaving and the side has more, so the new top isn't known until WALK finds it
+    // (publishing now would show the level that just left, and trade_signal would act on it)
+    logic top_leaving;
+    assign top_leaving = level_match && (level_data.order_count == 16'd1) && order_left
+                         && ((curr_is_buy && curr_price == top_bid_price && bid_level_count != 1)
+                             || (!curr_is_buy && curr_price == top_ask_price && ask_level_count != 1));
+
     // an add's slot is either its own level or empty, anything else is a collision
     logic add_has_level;
     assign add_has_level = level_match || !level_data.valid;
@@ -488,7 +495,7 @@ module order_book
                                     end
                                 end
 
-                                book_valid <= 1'b1;
+                                book_valid <= !top_leaving; // WALK publishes once it has the new top
                             end
                             else begin
                                 // order exists in L3 but the price doesn't have a level
@@ -604,6 +611,14 @@ module order_book
     end
 
     `ifdef SIM
+        // the level each side's top says it is (sim only, an extra read port)
+        level_t sva_bid_top_level;
+        level_t sva_ask_top_level;
+        always_comb begin
+            sva_bid_top_level = level_t'(bid_levels[price_slot(top_bid_price)]);
+            sva_ask_top_level = level_t'(ask_levels[price_slot(top_ask_price)]);
+        end
+
         assert property(
             @(posedge clk) disable iff (!rst_n)
             (best_bid_price != '0 && best_ask_price != 32'hFFFFFFFF) |-> (best_ask_price > best_bid_price)
@@ -638,6 +653,29 @@ module order_book
             @(posedge clk) disable iff (!rst_n)
             miss_count >= $past(miss_count)
         ) else $error("miss_count decremented somehow");
+        assert property(
+            @(posedge clk) disable iff (!rst_n)
+            !book_ok |=> !book_ok
+        ) else $error("book_ok came back without a reset");
+        assert property(
+            @(posedge clk) disable iff (!rst_n)
+            (bid_level_count != '0 || top_bid_price == '0) && (ask_level_count != '0 || top_ask_price == 32'hFFFFFFFF)
+        ) else $error("a side with no levels still has a top");
+        assert property(
+            @(posedge clk) disable iff (!rst_n)
+            book_valid |-> ($past(state) == UPDATE || $past(state) == WALK || $past(state) == RESCAN)
+        ) else $error("published outside the states that finish a msg");
+        // every published top is a real level: its ladder slot holds that exact price and total
+        assert property(
+            @(posedge clk) disable iff (!rst_n)
+            (book_valid && book_ok && top_bid_price != '0) |->
+                (sva_bid_top_level.valid && sva_bid_top_level.price == top_bid_price && sva_bid_top_level.total_shares == top_bid_shares)
+        ) else $error("published a top bid that L2 doesn't have");
+        assert property(
+            @(posedge clk) disable iff (!rst_n)
+            (book_valid && book_ok && top_ask_price != 32'hFFFFFFFF) |->
+                (sva_ask_top_level.valid && sva_ask_top_level.price == top_ask_price && sva_ask_top_level.total_shares == top_ask_shares)
+        ) else $error("published a top ask that L2 doesn't have");
     `endif
 
 endmodule

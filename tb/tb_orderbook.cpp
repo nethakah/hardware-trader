@@ -1203,6 +1203,33 @@ static void test_book_ok_drops_on_lost_order(){
     delete dut;
 }
 
+// when the top level empties and there are more, the new top isn't known until WALK finds it,
+// so the book publishes once at the end, never the level that just left
+static void test_emptied_top_publishes_once(){
+    std::printf("TEST38: emptying the top level publishes once, with the new top\n");
+    Vorder_book *dut = fresh_dut();
+
+    push_msg(dut, MSG_ADD, true, 1, 100, 500, 1230000);
+    push_msg(dut, MSG_ADD, true, 1, 101, 400, 1229500);
+    check(push_msg(dut, MSG_EXC, false, 1, 100, 500, 0), 1, "full execute of the top bid: 1 publish");
+    check(dut->best_bid_price, 1229500, "new top bid");
+    check(push_msg(dut, MSG_DEL, false, 1, 101, 0, 0), 1, "last bid level: 1 publish");
+    check(dut->best_bid_price, BID_EMPTY, "bids empty");
+
+    push_msg(dut, MSG_ADD, false, 1, 200, 300, 1231000);
+    push_msg(dut, MSG_ADD, false, 1, 201, 200, 1231500);
+    check(push_msg(dut, MSG_CXL, false, 1, 200, 300, 0), 1, "cancel all of the top ask: 1 publish");
+    check(dut->best_ask_price, 1231500, "new top ask");
+
+    // far enough that the walk gives up and RESCANs: still 1 publish
+    push_msg(dut, MSG_ADD, false, 1, 202, 100, 1500000);
+    check(push_msg(dut, MSG_DEL, false, 1, 201, 0, 0), 1, "top ask gone, next one $26.85 out: 1 publish");
+    check(dut->best_ask_price, 1500000, "found it");
+
+    dut->final();
+    delete dut;
+}
+
 int main(int argc, char **argv){
     Verilated::commandArgs(argc, argv);
 
@@ -1245,6 +1272,7 @@ int main(int argc, char **argv){
     test_walk_to_next_level();
     test_last_level_empties_side();
     test_book_ok_drops_on_lost_order();
+    test_emptied_top_publishes_once();
 
     std::printf("\n%s (Failures: %d)\n",
                 failures ? "FAILED" : "PASSED", failures);
