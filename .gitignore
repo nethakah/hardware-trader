@@ -27,3 +27,4 @@ sw/expected.txt
 tb/replay/count_types
 tb/replay/replay_book
 tb/replay/tier_sizing
+tb/replay/hash_fill

@@ -87,7 +87,8 @@ Which symbols and how many levels go on chip is the strategy's call, so instead 
 
 - About half of all messages touch the best level, 10 levels catch ~85% and 25 catch 93-95%.
 - With no spare slots, the top 100 at 25 levels moves 12.7M orders a day because levels bounce across the edge. 5 spare slots cut that 16x for +0.25 Mb.
-- The Mb assume the order pool is 100% full. How full a hashed pool really gets before it overflows is next.
+- The Mb above assume a 100% full order pool. `tb/replay/hash_fill.cpp` pushes the on-chip orders for the top 100 at 25 + 5 through real 4-way hashed pools: with 1 hash, some bucket overflows even with 65,536 buckets at 9% full. With 2 choices (insert into the emptier of 2 buckets, a lookup reads both on URAM's 2 ports in the same cycle) 24,576 buckets never overflow all day, and 32,768 (72 of 96 URAMs) is the pick for margin. If both buckets ever fill anyway, the plan is to fail closed.
+- Order refs are unique across the whole market (0 repeats across symbols all day), so 1 shared pool keyed by ref works for every symbol.
 
 ## Layout
 ```
@@ -129,6 +130,7 @@ build_logs/
 - Edge cases: every field at max and at 0, garbage bytes, reset mid-message, refs 0 and 2^64-1, the lowest and highest legal prices, full buckets, every U corner case, and MoldUDP64 heartbeats / end of session / truncated packets.
 - Mutation testing: I break the RTL on purpose and make sure a test fails for each break.
 - `tier_sizing --check` reruns the on-chip window rules on a plain list of held prices after every message and compares, a fake day where 1 bid bounces in and out pins the moved orders to numbers worked out by hand, and 7 deliberate breaks of the sizing code each fail at least one of those (fake days come from `tb/replay/gen_*_day.py`).
+- `hash_fill --selftest` runs hand-worked bucket cases (a full bucket overflows on 1 hash but not 2 choices, deletes free slots, the emptier bucket wins, ties go to the first), `--check` recounts the on-chip orders from the book after every message, its peak matches `tier_sizing` on every config, and 7 deliberate breaks each fail at least one of those.
 - SVA assertions on top of that (crossed book, AXI handshake rules, never firing into a halted symbol, ...).
 
 ## Quickstart
@@ -156,6 +158,12 @@ build_logs/
     ./tb/replay/tier_sizing <day>.NASDAQ_ITCH50.gz
 
     python3 tb/replay/gen_edge_day.py edge.gz && ./tb/replay/tier_sizing edge.gz --check
+```
+   How full a hashed order pool gets for 1 config (default top 100, 25 + 5 levels):
+```
+    clang++ -std=c++17 -O2 -Wall -Wextra -o tb/replay/hash_fill tb/replay/hash_fill.cpp tb/replay/itch_file_reader.cpp -lz
+    ./tb/replay/hash_fill --selftest
+    ./tb/replay/hash_fill <day>.NASDAQ_ITCH50.gz 100 25 5
 ```
 4. Out-of-context synth and impl:
 ```
