@@ -36,10 +36,27 @@ Each arc is condition / outputs, and only moves on a tvalid & tready handshake. 
 - SVAs for the rules that should never break (AXI handshakes, no crossed book, never firing when blocked).
 - Every bug fix starts with a test that fails on the old RTL, and then I break the fix on purpose to make sure the test catches it.
 
-## What's next
-- Multi-symbol: the busiest 100 symbols, with the top 25 levels of each on chip and the rest in DRAM. Already sized against a real day.
-- Order entry (OUCH) with a risk gate.
-- Ethernet in, so it's wire to trade.
+## Scope
+- [x] MoldUDP64 deframer with sequence gap detection
+- [x] ITCH 5.0 parser, all 23 message types (7 change the book, H/h gate trading, the rest get skipped)
+- [x] Three-level order book in LUTRAM
+- [x] Trade signal with a preloaded order and a kill switch
+- [x] Halt gating (H/h) and gap handling, fail closed
+- [x] Book fails closed after losing an order, and 1 fire per arm
+- [x] Golden reference model and randomized regression
+- [x] SVAs on every module
+- [x] Reference model over a full real Nasdaq day
+- [x] Running on ZCU104 over AXI-DMA
+- [x] Replay a real Nasdaq day through the RTL in Verilator
+- [x] Multi-symbol sizing on a real day (symbols x levels x spare slots vs on-chip memory and DRAM traffic)
+- [ ] Deframer and parser hardening (drop old or duplicate packets, full rate, resync on every msg boundary)
+- [ ] Formal proofs of the SVAs (SymbiYosys or JasperGold)
+- [ ] L3 into URAM and a bigger ladder (a real day peaks at 37,068 orders and 4,227 levels a side in one symbol)
+- [ ] Multi-symbol: the busiest 100 symbols, top 25 levels each on chip, the rest in DRAM
+- [ ] ASIC flow with Genus/Innovus to find PPA in SRAM instead of LUTRAM
+- [ ] Scatter-gather DMA for a real throughput number
+- [ ] Ethernet front end, so it's wire-to-trade
+- [ ] Order entry (OUCH over TCP) with a risk gate
 
 ## Running it
 Needs Verilator 5 and Vivado 2024.1. Every testbench has its build command at the top, e.g. end to end:
