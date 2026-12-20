@@ -768,7 +768,7 @@ static void test_halts_end2end(){
     build_mold_header(&packet[0], 1, 2);
     push_packet(dut, packet, n);
     check(dut->fire_count, 0, "no H yet, so nothing fires (fail closed)");
-    check(axi_read(dut, REG_SYMBOL_STATE), 0, "no state, not trading");
+    check(axi_read(dut, REG_SYMBOL_STATE), (1 << 10), "no state, not trading, book ok");
 
     // 2) seq 3: H 'T', then another ask at the trigger
     n = MOLD_HEADER_LEN;
@@ -782,6 +782,8 @@ static void test_halts_end2end(){
     build_mold_header(&packet[0], 3, 2);
     push_packet(dut, packet, n);
     check(dut->fire_count, 1, "trading now, fires");
+    check(axi_read(dut, REG_CONTROL), 0xA, "and the fire disarmed us");
+    axi_write(dut, REG_CONTROL, 0x3); // re-arm so only the halts decide the rest
 
     // 3) seq 5: H 'H' (news pending), then an even better ask
     n = MOLD_HEADER_LEN;
@@ -796,7 +798,7 @@ static void test_halts_end2end(){
     build_mold_header(&packet[0], 5, 2);
     push_packet(dut, packet, n);
     check(dut->fire_count, 1, "halted, no fire");
-    check(axi_read(dut, REG_SYMBOL_STATE), 'H', "state 'H', not trading");
+    check(axi_read(dut, REG_SYMBOL_STATE), (1 << 10) | 'H', "state 'H', not trading");
 
     // 4) seq 7: H 'T' back, but Nasdaq operationally halts it
     n = MOLD_HEADER_LEN;
@@ -815,7 +817,7 @@ static void test_halts_end2end(){
     build_mold_header(&packet[0], 7, 3);
     push_packet(dut, packet, n);
     check(dut->fire_count, 1, "Nasdaq op halt, no fire");
-    check(axi_read(dut, REG_SYMBOL_STATE), (1 << 8) | 'T', "state 'T' + op halt bit, not trading");
+    check(axi_read(dut, REG_SYMBOL_STATE), (1 << 10) | (1 << 8) | 'T', "state 'T' + op halt bit, not trading");
 
     // 5) seq 10: Nasdaq lifts it, BX halts it (doesn't matter to us), another ask
     n = MOLD_HEADER_LEN;
@@ -834,7 +836,7 @@ static void test_halts_end2end(){
     build_mold_header(&packet[0], 10, 3);
     push_packet(dut, packet, n);
     check(dut->fire_count, 2, "trading again (BX halt doesn't count), fires");
-    check(axi_read(dut, REG_SYMBOL_STATE), (1 << 9) | 'T', "state 'T', trading");
+    check(axi_read(dut, REG_SYMBOL_STATE), (1 << 10) | (1 << 9) | 'T', "state 'T', trading");
 
     check(dut->packet_count, 5, "5 packets");
     check(dut->gap_count, 0, "no gaps");
@@ -918,6 +920,169 @@ static void test_gap_trips_kill_switch(){
     delete dut;
 }
 
+// once the book has lost an order its top can be wrong in either direction, so nothing fires until a reset,
+// even on an update that looks perfectly good
+static void test_book_not_ok_never_fires(){
+    std::printf("TEST9: after a level collision or a miss, nothing fires (even on a good looking ask)\n");
+
+    OrderAdd bid;
+    bid.stock_locate = 1;
+    bid.tracking_num = 1;
+    bid.timestamp = 1000;
+    bid.order_ref_num = 100;
+    bid.is_buy = true;
+    bid.shares = 500;
+    bid.stock = "AAPL";
+    bid.price = 1230000;
+
+    OrderAdd ask = bid;
+    ask.is_buy = false;
+    ask.shares = 300;
+
+    OrderDelete del;
+    del.stock_locate = 1;
+    del.tracking_num = 3;
+    del.timestamp = 3000;
+
+    uint8_t a_msg[ORDER_ADD_LEN];
+    uint8_t d_msg[ORDER_DELETE_LEN];
+    uint8_t packet[256];
+    size_t n;
+
+    // 1) collision: ask 123.05 is $10.24 under 133.29, so it lands in a ladder slot that already has a price
+    Vtop *dut = fresh_dut();
+    preload(dut, true, true, 1230500, 100, 1000, 50); // buy 100 if the ask is 123.05 or better
+    push_trading_state(dut, 1, 'T');
+
+    n = MOLD_HEADER_LEN;
+    build_order_add(a_msg, bid);
+    n += build_mold_msg(&packet[n], a_msg, ORDER_ADD_LEN);
+    ask.order_ref_num = 200;
+    ask.price = 1332900;
+    build_order_add(a_msg, ask);
+    n += build_mold_msg(&packet[n], a_msg, ORDER_ADD_LEN);
+    build_mold_header(&packet[0], 2, 2);
+    push_packet(dut, packet, n);
+    check(dut->fire_count, 0, "spread too wide");
+
+    n = MOLD_HEADER_LEN;
+    ask.order_ref_num = 201;
+    ask.price = 1230500;
+    build_order_add(a_msg, ask);
+    n += build_mold_msg(&packet[n], a_msg, ORDER_ADD_LEN);
+    build_mold_header(&packet[0], 4, 1);
+    push_packet(dut, packet, n);
+    check(dut->level_collision_count, 1, "collided");
+    check(dut->fire_count, 0, "the collided ask never fires");
+
+    // a different slot, a real ask at 123.04: would fire on its own
+    n = MOLD_HEADER_LEN;
+    ask.order_ref_num = 202;
+    ask.price = 1230400;
+    build_order_add(a_msg, ask);
+    n += build_mold_msg(&packet[n], a_msg, ORDER_ADD_LEN);
+    build_mold_header(&packet[0], 5, 1);
+    push_packet(dut, packet, n);
+    check(axi_read(dut, REG_BEST_ASK_PRICE), 1230400, "the book does show the 123.04 ask");
+    check(dut->fire_count, 0, "but a book that lost a level doesn't fire");
+    check(axi_read(dut, REG_SYMBOL_STATE), (1 << 9) | 'T', "trading, but [10] says the book isn't ok");
+    dut->final();
+    delete dut;
+
+    // 2) miss: a delete for an order we never saw means we lost its add somewhere
+    dut = fresh_dut();
+    preload(dut, true, true, 1230500, 100, 1000, 50);
+    push_trading_state(dut, 1, 'T');
+
+    n = MOLD_HEADER_LEN;
+    build_order_add(a_msg, bid);
+    n += build_mold_msg(&packet[n], a_msg, ORDER_ADD_LEN);
+    del.order_ref_num = 999;
+    build_order_delete(d_msg, del);
+    n += build_mold_msg(&packet[n], d_msg, ORDER_DELETE_LEN);
+    build_mold_header(&packet[0], 2, 2);
+    push_packet(dut, packet, n);
+    check(dut->miss_count, 1, "missed");
+
+    n = MOLD_HEADER_LEN;
+    ask.order_ref_num = 203;
+    ask.price = 1230500;
+    build_order_add(a_msg, ask);
+    n += build_mold_msg(&packet[n], a_msg, ORDER_ADD_LEN);
+    build_mold_header(&packet[0], 4, 1);
+    push_packet(dut, packet, n);
+    check(dut->fire_count, 0, "ask at our trigger, but the book is missing an order");
+    dut->final();
+    delete dut;
+}
+
+// level-triggered without this: every book update while the ask sits at our trigger sent the same order again
+static void test_one_shot_end2end(){
+    std::printf("TEST10: a fire disarms end to end, so the same ask doesn't fire again until software re-arms\n");
+    Vtop *dut = fresh_dut();
+
+    preload(dut, true, true, 1230500, 100, 1000, 50); // buy 100 if the ask is 123.05 or better
+    push_trading_state(dut, 1, 'T');
+
+    OrderAdd bid;
+    bid.stock_locate = 1;
+    bid.tracking_num = 1;
+    bid.timestamp = 1000;
+    bid.order_ref_num = 100;
+    bid.is_buy = true;
+    bid.shares = 500;
+    bid.stock = "AAPL";
+    bid.price = 1230000;
+
+    OrderAdd ask = bid;
+    ask.is_buy = false;
+    ask.shares = 300;
+    ask.order_ref_num = 200;
+    ask.price = 1230500;
+
+    uint8_t a_msg[ORDER_ADD_LEN];
+    uint8_t packet[256];
+    size_t n;
+
+    // seq 2: bid + ask at the trigger, fires
+    n = MOLD_HEADER_LEN;
+    build_order_add(a_msg, bid);
+    n += build_mold_msg(&packet[n], a_msg, ORDER_ADD_LEN);
+    build_order_add(a_msg, ask);
+    n += build_mold_msg(&packet[n], a_msg, ORDER_ADD_LEN);
+    build_mold_header(&packet[0], 2, 2);
+    push_packet(dut, packet, n);
+    check(dut->fire_count, 1, "fires once");
+    check(axi_read(dut, REG_CONTROL), 0xA, "disarmed, [3] says a fire did it");
+
+    // seq 4, 5: 2 unrelated bids, the ask is still at our trigger
+    for (uint64_t seq = 4; seq <= 5; seq++){
+        n = MOLD_HEADER_LEN;
+        bid.order_ref_num = 100 + seq;
+        bid.price = 1229000 - 100*(uint32_t)seq; // whole pennies, like every real price from $1 up
+        build_order_add(a_msg, bid);
+        n += build_mold_msg(&packet[n], a_msg, ORDER_ADD_LEN);
+        build_mold_header(&packet[0], seq, 1);
+        push_packet(dut, packet, n);
+    }
+    check(dut->fire_count, 1, "no re-send on updates that didn't change anything we went after");
+    check(dut->level_collision_count, 0, "(no collisions, so this isn't book_ok blocking it)");
+
+    // software re-arms, the next update fires again
+    axi_write(dut, REG_CONTROL, 0x3);
+    n = MOLD_HEADER_LEN;
+    bid.order_ref_num = 110;
+    bid.price = 1228000;
+    build_order_add(a_msg, bid);
+    n += build_mold_msg(&packet[n], a_msg, ORDER_ADD_LEN);
+    build_mold_header(&packet[0], 6, 1);
+    push_packet(dut, packet, n);
+    check(dut->fire_count, 2, "fires again after the re-arm");
+
+    dut->final();
+    delete dut;
+}
+
 int main(int argc, char **argv){
     Verilated::commandArgs(argc, argv);
 
@@ -929,6 +1094,8 @@ int main(int argc, char **argv){
     test_real_mix_packet();
     test_halts_end2end();
     test_gap_trips_kill_switch();
+    test_book_not_ok_never_fires();
+    test_one_shot_end2end();
 
     std::printf("\n%s (Failures: %d)\n",
                 failures ? "FAILED" : "PASSED", failures);

@@ -61,6 +61,7 @@ The trade signal only fires when everything says it's safe, and anything uncerta
 - Nothing fires until an H 'T' (trading) arrives for the symbol. Nasdaq's spec says a symbol missing from the pre-open H spin should be treated as halted. H 'H' / 'P' / 'Q' and a Nasdaq operational halt (h with market 'Q') block it too.
 - A MoldUDP64 sequence gap trips the kill switch, since the lost packets could have held anything for our symbol. Software has to re-arm (bit 2 of the control register says a gap did it).
 - Switching symbols blocks trading until the new symbol's H.
+- A miss, bucket overflow or ladder collision means the book lost an order, so it can be wrong in either direction from then on. Nothing fires again until a reset (bit 10 of the symbol state register). An add that collides doesn't move the top either, since its delete could never take it back off.
 - A U never publishes the half-done book between its delete and its add.
 
 ## State machines

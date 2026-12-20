@@ -438,3 +438,23 @@ source fpga/scripts/create_bd.tcl
 - 2 choices fixes it: hash the ref 2 ways, insert into the emptier bucket, and a lookup reads both. URAM is true dual-port, so both reads land in the same cycle and lookup latency doesn't change. 16,384 buckets still overflows 56 times, 24,576 never does (worst moment had 5 full buckets), 32,768 never does with 2 full at worst.
 - Going with 2 choices and 32,768 buckets: a power of 2 so the bucket index is just bits of the hash, 72 of 96 URAMs, and more margin than 24,576 for a busier day. If both buckets are ever full anyway, the plan is to fail closed like a ladder collision does now: that order can't be tracked, so the book stops publishing for that symbol.
 - Peak orders matched `tier_sizing` on all 14 fake and deep-day configs. The selftest and `--check` (on-chip orders recounted from the book after every message) plus that cross-check caught all 7 deliberate breaks, and the selftest's tie case turned out to be silently skipping itself until I made it search for a ref with 2 different buckets.
+
+### log-75: Full RTL review (2026-12-19)
+- Went through every module before building multi-symbol on top of it. 4 real bugs and 5 gaps:
+    1. trade_signal is level-triggered: it fires on every book update while the conditions hold, so it keeps re-sending the same order at liquidity it already went after. Needs a gate before anything else.
+    2. The book failed open after losing an order (bug-17).
+    3. The FIFO crossing had no skew limit on the gray pointers (bug-18).
+    4. A packet with an old seq (duplicate or reordered, normal on UDP and with A/B feeds) counts as a huge gap and its msgs go to the book a second time. Has to drop instead.
+    5. The deframer only passes 1 payload byte every 2 cycles (`tready = !tvalid` leaves a dead cycle). Fine against the 100 MB/s DMA, not against 10G.
+    6. The parser frames msgs from its own length table and never sees MoldUDP's boundaries, so 1 bad byte throws it off until it lands on a type byte by luck. A msg length of 0 makes the deframer swallow 65,535 bytes.
+    7. Config writes aren't atomic (price, size, side are separate writes while armed), and status reads can tear (bid price and bid shares from different updates). Shadow registers + commit.
+    8. The latency timers start from the most recent byte in, not the last byte of the msg that fired, so they read low.
+    9. The book memories aren't cleared on reset or a symbol switch (fine today only because `run.py` reloads the bitstream).
+- `book_ok` is sticky until reset instead of re-armable like a gap. A gap might not have touched our symbol, so software looking and re-arming makes sense, but a miss / overflow / collision on our symbol means an order is definitely gone and nothing in the feed brings it back. Recovering needs a fresh book (a reset, or a snapshot later).
+- A collided add no longer moves the top: the top should only ever come from a level L2 has, otherwise the delete can't take it back off. The book is wrong either way after a collision, which is what `book_ok` is for.
+- The CDC fix keeps the constraints on just the FIFO's paths, so any other crossing that shows up later gets timed (and fails) instead of being silently ignored by a blanket clock group.
+
+### log-76: One-shot until there's a risk gate (2026-12-19)
+- Firing again is fine when it's a new decision (3 sellers each posting 100 and we want all 300), but trade_signal can't tell new liquidity from liquidity it already sent an order at. Knowing that takes the exchange's acks and fills, which come with OUCH in phase 2.
+- Real firms send thousands of orders a second, but each one goes through a pre-trade risk gate (position, open orders, rate limits, fat-finger caps; SEC 15c3-5 requires it). Until fills come back, the only thing to count is what's been sent, so for now 1 fire disarms and software re-arms.
+- The risk gate replaces this in phase 2: a budget on what's sent (worst case, as if all of it filled), re-firing only when our side of the book changes, max order size, and fills / cancels from the exchange bringing the count back down. One-shot is that gate with a budget of 1.

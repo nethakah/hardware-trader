@@ -44,6 +44,7 @@ static void reset(Vtrade_signal *dut){
     dut->best_ask_price = ASK_EMPTY;
     dut->best_bid_shares = 0;
     dut->best_ask_shares = 0;
+    dut->book_ok = 1;
     dut->symbol_trading = 1; // the book decides this (blocked until H 'T'), here it's on so the other gates get tested alone
 
     for (int i = 0; i < RESET_CYCLES; i++){
@@ -315,6 +316,47 @@ static void test_spread_readable(){
 }
 
 
+// a book that lost an order can show a top that isn't on the exchange anymore, so it's a hard no like a halt
+static void test_book_not_ok_blocks_fire(){
+    std::printf("TEST12: a book that lost an order never fires\n");
+    Vtrade_signal *dut = fresh_dut();
+
+    preload(dut, true, true, 1230500, 100, 1000, 50);
+    dut->book_ok = 0;
+    check(market_update(dut, 1230000, 5000, 1230500, 500), false, "book not ok blocks fire");
+    check(dut->fire_count, 0, "fire_count unchanged");
+
+    dut->final();
+    delete dut;
+}
+
+// the CSR disarms on a fire, but that lands the cycle after, so a 2nd update right behind the fire can't sneak out
+static void test_no_back_to_back_fire(){
+    std::printf("TEST13: 2 book updates in a row while armed is held only fire once\n");
+    Vtrade_signal *dut = fresh_dut();
+
+    preload(dut, true, true, 1230500, 100, 1000, 50);
+    dut->best_bid_price = 1230000;
+    dut->best_ask_price = 1230500;
+    dut->best_bid_shares = 5000;
+    dut->best_ask_shares = 500;
+
+    int fires = 0;
+    dut->book_valid = 1;
+    tick(dut);
+    fires += dut->order_fire;
+    tick(dut);
+    fires += dut->order_fire;
+    dut->book_valid = 0;
+    tick(dut);
+    fires += dut->order_fire;
+    check(fires, 1, "1 fire for 2 back to back updates");
+    check(dut->fire_count, 1, "fire_count = 1");
+
+    dut->final();
+    delete dut;
+}
+
 int main(int argc, char **argv){
     Verilated::commandArgs(argc, argv);
 
@@ -329,6 +371,8 @@ int main(int argc, char **argv){
     test_one_fire_per_update();
     test_spread_readable();
     test_halt_blocks_fire();
+    test_book_not_ok_blocks_fire();
+    test_no_back_to_back_fire();
 
     std::printf("\n%s (Failures: %d)\n",
                 failures ? "FAILED" : "PASSED", failures);

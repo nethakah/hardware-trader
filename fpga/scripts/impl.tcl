@@ -25,6 +25,9 @@ phys_opt_design -directive AggressiveExplore
 # the numbers
 report_timing_summary -file $outdir/timing_route.rpt
 report_utilization -file $outdir/utilization_route.rpt
+# every clock crossing and whether it's safe, and whether the gray pointer bits met their skew limit
+report_cdc -details -file $outdir/cdc_route.rpt
+report_bus_skew -file $outdir/bus_skew_route.rpt
 report_timing -sort_by group -max_paths 10 -path_type summary -file $outdir/timing_paths.rpt
 report_timing -delay_type max -max_paths 10 -nworst 1 -unique_pins -file $outdir/timing_route_critical.rpt
 

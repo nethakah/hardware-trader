@@ -76,7 +76,9 @@ static void reset(Vtop_csr *dut){
     dut->trading_state = 0;
     dut->nasdaq_op_halted = 0;
     dut->symbol_trading = 0;
+    dut->book_ok = 0;
     dut->gap_detected = 0;
+    dut->order_fire = 0;
 
     for (int i = 0; i < RESET_CYCLES; i++){
         tick(dut);
@@ -317,6 +319,10 @@ static void test_status_read(){
     dut->eval();
     check(axi_read(dut, REG_SYMBOL_STATE), (1 << 9) | 'T', "state 'T', trading allowed in [9]");
 
+    dut->book_ok = 1;
+    dut->eval();
+    check(axi_read(dut, REG_SYMBOL_STATE), (1 << 10) | (1 << 9) | 'T', "book ok in [10]");
+
     //
     dut->final();
     delete dut;
@@ -427,6 +433,54 @@ static void test_gap_trips_kill_switch(){
     delete dut;
 }
 
+// one-shot: every fire disarms, so the same order can't go out again until software looks and re-arms
+static void test_fire_disarms(){
+    std::printf("TEST10: a fire disarms until software re-arms\n");
+    Vtop_csr *dut = fresh_dut();
+
+    axi_write(dut, REG_CONTROL, 0x3); // armed, buy
+    dut->order_fire = 1; // 1 cycle pulse like trade_signal
+    tick(dut);
+    dut->order_fire = 0;
+    check(dut->cfg_armed, 0, "disarmed right after the fire");
+    check(dut->cfg_side, 1, "side untouched");
+    check(axi_read(dut, REG_CONTROL), 0xA, "[3] says a fire did it, [1] side kept");
+
+    axi_write(dut, REG_CONTROL, 0x3);
+    check(dut->cfg_armed, 1, "software re-armed");
+    check(axi_read(dut, REG_CONTROL), 0x3, "re-arming clears the fire bit");
+
+    // gap and fire bits are separate, and a re-arm clears both
+    dut->gap_detected = 1;
+    dut->order_fire = 1;
+    tick(dut);
+    dut->gap_detected = 0;
+    dut->order_fire = 0;
+    check(axi_read(dut, REG_CONTROL), 0xE, "both bits set");
+    axi_write(dut, REG_CONTROL, 0x3);
+    check(axi_read(dut, REG_CONTROL), 0x3, "both cleared by 1 re-arm");
+
+    // a fire in the EXACT cycle a re-arm commits still disarms
+    axi_write(dut, REG_CONTROL, 0x0);
+    dut->s_axi_awaddr = REG_CONTROL;
+    dut->s_axi_awvalid = 1;
+    dut->s_axi_wdata = 0x3;
+    dut->s_axi_wstrb = 0xF;
+    dut->s_axi_wvalid = 1;
+    dut->s_axi_bready = 1;
+    dut->eval();
+    tick(dut);
+    dut->s_axi_awvalid = 0;
+    dut->s_axi_wvalid = 0;
+    dut->order_fire = 1;
+    tick(dut);
+    dut->order_fire = 0;
+    check(dut->cfg_armed, 0, "a fire in the same cycle as the re-arm still wins");
+
+    dut->final();
+    delete dut;
+}
+
 // make sure we handle receiving data first or address first
 static void test_write_data_first(){
     std::printf("TEST8: W arrive before AW\n");
@@ -478,6 +532,7 @@ int main(int argc, char **argv){
     test_write_split_channels();
     test_write_data_first();
     test_gap_trips_kill_switch();
+    test_fire_disarms();
 
     std::printf("\n%s (Failures: %d)\n",
                 failures ? "FAILED" : "PASSED", failures);

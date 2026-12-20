@@ -29,6 +29,10 @@ module order_book
     output logic nasdaq_op_halted, // h with market code 'Q': Nasdaq itself halted the symbol (where our orders go)
     output logic symbol_trading, // OK to trade = H said 'T' and Nasdaq isn't operationally halted
 
+    // 0 once a miss, overflow or collision says the book is missing something, and only a reset brings it back
+    // (it can't heal itself: the lost order never comes back, so anything built on it stays wrong)
+    output logic book_ok,
+
     // status updates
     output logic[31:0] overflow_count, // no free slot in bucket to Add
     output logic[31:0] miss_count, // executed/del referenced an order not in the book
@@ -92,6 +96,10 @@ module order_book
     // store its price on the level to verify hash landed on right one
     logic level_match;
     assign level_match = level_data.valid && (level_data.price == curr_price);
+
+    // an add's slot is either its own level or empty, anything else is a collision
+    logic add_has_level;
+    assign add_has_level = level_match || !level_data.valid;
 
     // for rescanning when top of book level empties
     logic[LEVEL_ADDR_WIDTH-1:0] rescan_index;
@@ -236,6 +244,7 @@ module order_book
             overflow_count <= '0;
             miss_count <= '0;
             level_collision_count <= '0;
+            book_ok <= 1'b1;
             book_valid <= '0;
             rpl_pending <= '0;
             bid_level_count <= '0;
@@ -324,6 +333,7 @@ module order_book
                     else begin
                         // order not in the book or Add was lost in a seq gap
                         miss_count <= miss_count + 32'd1;
+                        book_ok <= '0;
                         state <= IDLE;
                     end
                 end 
@@ -371,10 +381,12 @@ module order_book
                                 else begin
                                     // slot has a different price, so ladder is undersized or hash is cooked
                                     level_collision_count <= level_collision_count + 32'd1;
+                                    book_ok <= '0;
                                 end
 
                                 // Top of Book
-                                if (curr_is_buy) begin
+                                // only from a level L2 actually has, or a delete later can't find it and the top gets stuck on it
+                                if (add_has_level && curr_is_buy) begin
                                     if (curr_msg.price == top_bid_price) begin
                                         top_bid_shares <= level_data.total_shares + curr_msg.shares;
                                     end
@@ -389,7 +401,7 @@ module order_book
                                     end
                                 end
 
-                                else begin
+                                else if (add_has_level) begin
                                     if (curr_msg.price == top_ask_price) begin
                                         top_ask_shares <= level_data.total_shares + curr_msg.shares;
                                     end
@@ -406,6 +418,7 @@ module order_book
                             end
                             else begin
                                 overflow_count <= overflow_count + 32'd1;
+                                book_ok <= '0;
                             end
                         end
 
@@ -480,6 +493,7 @@ module order_book
                             else begin
                                 // order exists in L3 but the price doesn't have a level
                                 level_collision_count <= level_collision_count + 32'd1;
+                                book_ok <= '0;
                             end
                         end
 

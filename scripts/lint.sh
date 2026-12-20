@@ -12,4 +12,10 @@ verilator $FLAGS --top-module top_csr rtl/top_csr.sv
 verilator $FLAGS --top-module async_fifo rtl/async_fifo.sv
 verilator $FLAGS --top-module skid_buffer rtl/skid_buffer.sv
 
+# a depth that isn't a power of 2 breaks the gray pointers, so it has to fail elaboration
+if verilator --lint-only -GDEPTH=12 rtl/async_fifo.sv > /dev/null 2>&1; then
+    echo "async_fifo accepted DEPTH=12"
+    exit 1
+fi
+
 echo "(!) Lint clean"

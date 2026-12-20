@@ -1146,6 +1146,63 @@ static void test_bucket_overflow(){
     delete dut;
 }
 
+// a miss, overflow or collision means an order the book should have is gone, and it never comes back on its own
+// so book_ok drops on the first one and stays down until a reset
+static void test_book_ok_drops_on_lost_order(){
+    std::printf("TEST37: a miss, overflow or level collision drops book_ok, and only a reset brings it back\n");
+    Vorder_book *dut = fresh_dut();
+
+    check(dut->book_ok, 1, "ok out of reset");
+    push_msg(dut, MSG_ADD, true, 1, 100, 500, 1230000);
+    push_msg(dut, MSG_EXC, false, 1, 100, 200, 0);
+    push_msg(dut, MSG_CXL, false, 1, 100, 100, 0);
+    push_msg(dut, MSG_DEL, false, 1, 100, 0, 0);
+    check(dut->book_ok, 1, "add / execute / cancel / delete keep it ok");
+    push_msg(dut, MSG_DEL, false, 2, 999, 0, 0);
+    check(dut->book_ok, 1, "another symbol's unknown ref isn't our problem");
+
+    push_msg(dut, MSG_DEL, false, 1, 999, 0, 0);
+    check(dut->miss_count, 1, "miss counted");
+    check(dut->book_ok, 0, "a miss drops it");
+    push_msg(dut, MSG_ADD, true, 1, 101, 100, 1230000);
+    push_msg(dut, MSG_DEL, false, 1, 101, 0, 0);
+    check(dut->book_ok, 0, "normal msgs after don't bring it back");
+    reset(dut);
+    check(dut->book_ok, 1, "a reset does");
+    dut->final();
+    delete dut;
+
+    // U on a ref we never saw is a miss too
+    dut = fresh_dut();
+    push_replace(dut, 1, 555, 556, 100, 1230000, true);
+    check(dut->book_ok, 0, "U on an unknown ref drops it");
+    dut->final();
+    delete dut;
+
+    // overflow: 5 refs that all hash to the same bucket
+    dut = fresh_dut();
+    uint64_t refs[5] = {7, 1031, 2055, 3079, 4103};
+    for (int i = 0; i < 4; i++){
+        push_msg(dut, MSG_ADD, true, 1, refs[i], 100, 1230000 - 100*i);
+    }
+    check(dut->book_ok, 1, "4 in 1 bucket is fine");
+    push_msg(dut, MSG_ADD, true, 1, refs[4], 100, 1229000);
+    check(dut->overflow_count, 1, "5th overflowed");
+    check(dut->book_ok, 0, "an overflow drops it");
+    dut->final();
+    delete dut;
+
+    // collision: $10.24 apart share a ladder slot
+    dut = fresh_dut();
+    push_msg(dut, MSG_ADD, true, 1, 400, 100, 1230000);
+    push_msg(dut, MSG_ADD, true, 1, 401, 100, 1332400); // $10.24 above, a better bid
+    check(dut->level_collision_count, 1, "collided");
+    check(dut->book_ok, 0, "a collision drops it");
+    check(dut->best_bid_price, 1230000, "the top stays on what L2 has (a delete could never take 133.24 back off)");
+    dut->final();
+    delete dut;
+}
+
 int main(int argc, char **argv){
     Verilated::commandArgs(argc, argv);
 
@@ -1187,6 +1244,7 @@ int main(int argc, char **argv){
     test_ladder_tick_index();
     test_walk_to_next_level();
     test_last_level_empties_side();
+    test_book_ok_drops_on_lost_order();
 
     std::printf("\n%s (Failures: %d)\n",
                 failures ? "FAILED" : "PASSED", failures);

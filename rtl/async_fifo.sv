@@ -22,6 +22,12 @@ module async_fifo #(
 );
     localparam int ADDR_WIDTH = $clog2(DEPTH);
 
+    // the pointers count to 2*DEPTH and wrap, and a gray count only changes 1 bit at that wrap if 2*DEPTH is a power of 2
+    // (any other depth and a sync can catch several bits moving at once). full also needs ADDR_WIDTH >= 2
+    if ((DEPTH & (DEPTH - 1)) != 0 || DEPTH < 4) begin : g_bad_depth
+        $error("async_fifo DEPTH has to be a power of 2 and at least 4");
+    end
+
     logic[DATA_WIDTH-1:0] mem[DEPTH];
 
     // binary pointers for incremeneting and addressing memory

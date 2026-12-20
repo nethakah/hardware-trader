@@ -105,6 +105,7 @@ module top
     logic book_valid;
     logic[7:0] trading_state;
     logic nasdaq_op_halted;
+    logic book_ok;
 
     // latency measurement/tracker via timestamps since software cant time ns events
     logic[31:0] cycle_count; // 1 tick per core_clk
@@ -214,7 +215,9 @@ module top
         .trading_state(trading_state),
         .nasdaq_op_halted(nasdaq_op_halted),
         .symbol_trading(symbol_trading),
-        .gap_detected(gap_detected)
+        .book_ok(book_ok),
+        .gap_detected(gap_detected),
+        .order_fire(order_fire)
     );
 
     /* 
@@ -325,6 +328,7 @@ module top
         .trading_state(trading_state),
         .nasdaq_op_halted(nasdaq_op_halted),
         .symbol_trading(symbol_trading),
+        .book_ok(book_ok),
 
         // out (status/checks signals)
         .overflow_count(overflow_count),
@@ -352,6 +356,7 @@ module top
         .best_ask_shares(book_ask_shares),
         .book_valid(book_valid),
         .symbol_trading(symbol_trading),
+        .book_ok(book_ok),
 
         // in (cfg order and gates from software)
         .cfg_armed(cfg_armed),

@@ -14,6 +14,7 @@ module trade_signal
     input logic[31:0] best_ask_shares,
     input logic book_valid, // pulse
     input logic symbol_trading, // from H/h: 0 = halted, paused, or no H seen yet (never fire)
+    input logic book_ok, // from the book: 0 = it lost an order somewhere, so its top can't be trusted (never fire)
 
     // cfg_* configuration ports (to be written in software over AXI4-lite)
     input logic cfg_armed, // 1=go, 0=killswitch
@@ -87,13 +88,17 @@ end
 // symbol_trading sits right next to the kill switch: both are hard NOs no matter what the market looks like
 logic conditions_ok;
 always_comb begin
-    if (!cfg_armed || !symbol_trading || !market_valid || !price_ok || !size_ok || !spread_ok) begin
+    if (!cfg_armed || !symbol_trading || !book_ok || !market_valid || !price_ok || !size_ok || !spread_ok) begin
         conditions_ok = '0;
     end 
     else begin
         conditions_ok = 1'b1;
     end
 end
+
+// the CSR disarms on a fire, but that lands a cycle later, so a 2nd book update right behind a fire is blocked here
+logic can_fire;
+assign can_fire = conditions_ok && !order_fire;
 
 // release preloaded order (NO COMPUTING JUST GRABBING FROM cfg_* at the right time)
 always_ff @(posedge clk) begin
@@ -107,7 +112,7 @@ always_ff @(posedge clk) begin
     else begin
         order_fire <= '0; // pulse
         // fire when book updates, not continuously (works because book_valid is a pulse)
-        if (book_valid && conditions_ok) begin
+        if (book_valid && can_fire) begin
             order_fire <= 1'b1;
             order_side <= cfg_side;
             
@@ -143,6 +148,11 @@ end
         order_fire |-> $past(symbol_trading) // if order_fire, then must have been allowed to trade last cycle
     )
     else $error("fired into a halted symbol (or one with no H yet)");
+    assert property(
+        @(posedge clk) disable iff (!rst_n)
+        order_fire |-> $past(book_ok)
+    )
+    else $error("fired on a book that lost an order");
     assert property(
         @(posedge clk) disable iff (!rst_n)
         order_fire |-> $past(market_valid) // if order_fire, then must be valid last cycle

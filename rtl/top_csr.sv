@@ -63,7 +63,9 @@ module top_csr #(
     input logic[7:0] trading_state,
     input logic nasdaq_op_halted,
     input logic symbol_trading,
-    input logic gap_detected // 1 cycle pulse from the deframer, trips the kill switch
+    input logic book_ok,
+    input logic gap_detected, // 1 cycle pulse from the deframer, trips the kill switch
+    input logic order_fire // 1 cycle pulse from trade_signal
 );
 
     // register map
@@ -89,6 +91,8 @@ module top_csr #(
     localparam logic[5:0] REG_LATENCY_MAX = 6'h15; // R; cycles, worst latency we got
     localparam logic[5:0] REG_PACKET_LATENCY = 6'h16; // R; cycles, packet from start to fire
     localparam logic[5:0] REG_SYMBOL_STATE = 6'h17; // R; [7:0]=last H state ('T'/'H'/'P'/'Q', 0 = no H yet) [8]=Nasdaq op halt [9]=allowed to trade
+    // REG_CONTROL [3]=R; disarmed by a fire
+    // REG_SYMBOL_STATE [10]=book ok (no miss, overflow or collision since reset)
     localparam logic[1:0] RESP_OKAY = 2'b00; // response code (tell master whether it worked)
 
     logic[5:0] write_index;
@@ -115,6 +119,10 @@ module top_csr #(
     // HI = the kill switch got tripped by a sequence gap (not by software), stays until software re-arms
     logic gap_tripped;
 
+    // HI = the last disarm came from a fire. one-shot until there's a risk gate: without fills coming back from the
+    // exchange we can't tell new liquidity from liquidity we already went after, so the same order never goes out twice
+    logic fire_tripped;
+
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             aw_held <= '0;
@@ -131,6 +139,7 @@ module top_csr #(
             cfg_size_min <= '0;
             cfg_stock_locate <= '0;
             gap_tripped <= '0;
+            fire_tripped <= '0;
         end
         else begin
             if (s_axi_awvalid && s_axi_awready) begin
@@ -148,6 +157,7 @@ module top_csr #(
                         cfg_side <= w_data[1];
                         if (w_data[0]) begin
                             gap_tripped <= '0; // re-arming = software saying the book is good to trade on again
+                            fire_tripped <= '0;
                         end
                     end
                     REG_TRIGGER_PRICE: begin
@@ -184,6 +194,11 @@ module top_csr #(
                 cfg_armed <= '0;
                 gap_tripped <= 1'b1;
             end
+            // after the write commit so a fire in the same cycle as a re-arm still wins
+            if (order_fire) begin
+                cfg_armed <= '0;
+                fire_tripped <= 1'b1;
+            end
         end
     end
     assign s_axi_bresp = RESP_OKAY;
@@ -206,7 +221,7 @@ module top_csr #(
                 ar_index <= read_index;
                 case (read_index)
                     REG_CONTROL: begin
-                        s_axi_rdata <= {29'd0, gap_tripped, cfg_side, cfg_armed};
+                        s_axi_rdata <= {28'd0, fire_tripped, gap_tripped, cfg_side, cfg_armed};
                     end
                     REG_TRIGGER_PRICE: begin
                         s_axi_rdata <= cfg_trigger_price;
@@ -269,7 +284,7 @@ module top_csr #(
                         s_axi_rdata <= packet_latency_cycles;
                     end
                     REG_SYMBOL_STATE: begin
-                        s_axi_rdata <= {22'd0, symbol_trading, nasdaq_op_halted, trading_state};
+                        s_axi_rdata <= {21'd0, book_ok, symbol_trading, nasdaq_op_halted, trading_state};
                     end
                     default: begin
                         s_axi_rdata <= '0;
@@ -305,6 +320,10 @@ module top_csr #(
         @(posedge clk) disable iff (!rst_n)
         gap_detected |=> !cfg_armed
     ) else $error("sequence gap didn't trip the kill switch");
+    assert property(
+        @(posedge clk) disable iff (!rst_n)
+        order_fire |=> !cfg_armed
+    ) else $error("a fire didn't disarm");
 `endif
 
 endmodule
