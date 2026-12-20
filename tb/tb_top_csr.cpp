@@ -36,6 +36,8 @@ static constexpr uint32_t REG_LATENCY_MIN = 0x50;
 static constexpr uint32_t REG_LATENCY_MAX = 0x54;
 static constexpr uint32_t REG_PACKET_LATENCY = 0x58;
 static constexpr uint32_t REG_SYMBOL_STATE = 0x5C;
+static constexpr uint32_t REG_DUP_COUNT = 0x60;
+static constexpr uint32_t REG_MSG_ERROR_COUNT = 0x64;
 
 static void tick(Vtop_csr *dut){
     REQUIRES(dut != nullptr);
@@ -79,6 +81,9 @@ static void reset(Vtop_csr *dut){
     dut->book_ok = 0;
     dut->gap_detected = 0;
     dut->order_fire = 0;
+    dut->frame_error = 0;
+    dut->dup_count = 0;
+    dut->msg_error_count = 0;
 
     for (int i = 0; i < RESET_CYCLES; i++){
         tick(dut);
@@ -481,6 +486,30 @@ static void test_fire_disarms(){
     delete dut;
 }
 
+// a packet whose framing broke can lose msgs with no sequence gap to show it, so it disarms like a gap
+static void test_frame_error_disarms(){
+    std::printf("TEST11: a framing error disarms until software re-arms, and the new counters read back\n");
+    Vtop_csr *dut = fresh_dut();
+
+    axi_write(dut, REG_CONTROL, 0x3);
+    dut->frame_error = 1;
+    tick(dut);
+    dut->frame_error = 0;
+    check(dut->cfg_armed, 0, "disarmed");
+    check(axi_read(dut, REG_CONTROL), 0x12, "[4] says bad framing did it, [1] side kept");
+    axi_write(dut, REG_CONTROL, 0x3);
+    check(axi_read(dut, REG_CONTROL), 0x3, "re-arming clears it");
+
+    dut->dup_count = 17;
+    dut->msg_error_count = 4;
+    dut->eval();
+    check(axi_read(dut, REG_DUP_COUNT), 17, "dup_count");
+    check(axi_read(dut, REG_MSG_ERROR_COUNT), 4, "msg_error_count");
+
+    dut->final();
+    delete dut;
+}
+
 // make sure we handle receiving data first or address first
 static void test_write_data_first(){
     std::printf("TEST8: W arrive before AW\n");
@@ -533,6 +562,7 @@ int main(int argc, char **argv){
     test_write_data_first();
     test_gap_trips_kill_switch();
     test_fire_disarms();
+    test_frame_error_disarms();
 
     std::printf("\n%s (Failures: %d)\n",
                 failures ? "FAILED" : "PASSED", failures);

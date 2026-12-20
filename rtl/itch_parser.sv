@@ -11,16 +11,21 @@ module itch_parser
     // transfer only on tvalid && tready
     input logic[7:0] s_axis_tdata, // 1 ITCH byte
     input logic       s_axis_tvalid, // upstream (MoldUDP64 deframer or tb): validate byte is real
+    input logic       s_axis_tlast, // last byte of 1 msg, from MoldUDP's length field
     output logic      s_axis_tready, // us: always 1 for now (we can always accept 1 byte)
 
     // Master - parsed msg out
     output msg_t      m_axis_tdata, // 480b packed msg
     output logic      m_axis_tvalid, // us: bundle is valid
-    input logic       m_axis_tready // downstream (orderbook): it can accept stuff
+    input logic       m_axis_tready, // downstream (orderbook): it can accept stuff
+
+    output logic msg_error, // 1 cycle pulse: a msg whose type or length didn't match its boundary got dropped
+    output logic[31:0] msg_error_count
 );
-    typedef enum logic{
-        READ_TYPE = 1'b0, // incoming byte is msg type code (offset 0)
-        READ_BODY = 1'b1 // incoming byte is a field byte of curr msg
+    typedef enum logic[1:0]{
+        READ_TYPE = 2'd0, // incoming byte is msg type code (offset 0)
+        READ_BODY = 2'd1, // incoming byte is a field byte of curr msg
+        SKIP_MSG = 2'd2 // a msg that can't be trusted (unknown type, or wrong length): eat it to its tlast
     } state_enum;
 
     state_enum state;
@@ -33,7 +38,8 @@ module itch_parser
 
     // dont accept bytes when we're holding output which the skid buffer cannot take
     // skid fills --> parser stops consuming --> FIFO fills --> DMA pauses = lossless
-    assign s_axis_tready = !fsm_tvalid; // since fsm_tvalid is only high when a msg is waiting to handoff
+    // a new byte can come in the same cycle the skid buffer takes the finished msg, so no bubble between msgs
+    assign s_axis_tready = !fsm_tvalid || fsm_tready;
 
     // padding added for testbench C++ extraction from bits easier
     assign fsm_tdata.rsvd0 = '0;
@@ -47,7 +53,11 @@ module itch_parser
             state <= READ_TYPE;
             byte_index <= '0;
             fsm_tvalid <= '0;
+            msg_error <= '0;
+            msg_error_count <= '0;
         end else begin
+            msg_error <= '0;
+
             if (fsm_tvalid && fsm_tready) begin
                 fsm_tvalid <= '0;
             end
@@ -58,13 +68,21 @@ module itch_parser
                     READ_TYPE: begin
                         // every ITCH 5.0 type has a length, so we walk the body of ALL of them
                         // (decode_type gives MSG_NONE for the ones the book doesn't use, so they get dropped at the end)
-                        if (msg_length(s_axis_tdata) != 6'd0) begin
+                        // not an ITCH type, or a msg that ends on its type byte: drop the whole msg at its tlast
+                        // (resyncing at the boundary means a body byte can never get read as a type)
+                        if (msg_length(s_axis_tdata) == 6'd0 || s_axis_tlast) begin
+                            msg_error <= 1'b1;
+                            msg_error_count <= msg_error_count + 32'd1;
+                            if (!s_axis_tlast) begin
+                                state <= SKIP_MSG;
+                            end
+                        end
+                        else begin
                             fsm_tdata.msg_type <= decode_type(s_axis_tdata);
                             curr_len <= msg_length(s_axis_tdata);
                             byte_index <= 6'd1;
                             state <= READ_BODY;
                         end
-                        // else not an ITCH 5.0 type at all, stay in READ_TYPE (only happens if framing is already lost)
                     end
 
                     READ_BODY: begin
@@ -205,15 +223,32 @@ module itch_parser
                         endcase // END OF MESSAGE! 
                         
                         // curr_len = total bytes
-                        if (byte_index == curr_len - 6'd1) begin
+                        // the type's length and MoldUDP's boundary have to agree, or the msg can't be trusted
+                        if (byte_index == curr_len - 6'd1 && s_axis_tlast) begin
                             // only hand the book what changes it; S, R, P, etc. are consumed and dropped here
                             if (fsm_tdata.msg_type != MSG_NONE) begin
                                 fsm_tvalid <= 1'b1;
                             end
                             state <= READ_TYPE;
-                        end else begin
+                        end
+                        else if (byte_index == curr_len - 6'd1 || s_axis_tlast) begin
+                            msg_error <= 1'b1;
+                            msg_error_count <= msg_error_count + 32'd1;
+                            state <= s_axis_tlast ? READ_TYPE : SKIP_MSG;
+                        end
+                        else begin
                             byte_index <= byte_index + 6'd1;
                         end
+                    end
+
+                    SKIP_MSG: begin
+                        if (s_axis_tlast) begin
+                            state <= READ_TYPE;
+                        end
+                    end
+
+                    default: begin
+                        state <= READ_TYPE;
                     end
                 endcase
             end
@@ -261,6 +296,20 @@ module itch_parser
             @(posedge clk) disable iff (!rst_n)
             (state == READ_BODY) |-> ((curr_len != 6'd0) && (byte_index < curr_len))
         ) else $error("walking a msg body past its length");
+        // a msg boundary always resyncs the parser
+        assert property(
+            @(posedge clk) disable iff (!rst_n)
+            (s_axis_tvalid && s_axis_tready && s_axis_tlast) |=> (state == READ_TYPE)
+        ) else $error("a msg's tlast didn't resync the parser");
+        // a msg only goes out when its type's length and its tlast agree
+        assert property(
+            @(posedge clk) disable iff (!rst_n)
+            $rose(fsm_tvalid) |-> $past(s_axis_tvalid && s_axis_tready && s_axis_tlast && state == READ_BODY && byte_index == curr_len - 6'd1)
+        ) else $error("a msg went out without its length and tlast agreeing");
+        assert property(
+            @(posedge clk) disable iff (!rst_n)
+            (msg_error_count != $past(msg_error_count)) |-> (msg_error && msg_error_count == $past(msg_error_count) + 32'd1)
+        ) else $error("msg_error_count moved without a msg_error, or by more than 1");
     `endif
 
 endmodule

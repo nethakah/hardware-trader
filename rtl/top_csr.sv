@@ -65,6 +65,9 @@ module top_csr #(
     input logic symbol_trading,
     input logic book_ok,
     input logic gap_detected, // 1 cycle pulse from the deframer, trips the kill switch
+    input logic frame_error, // 1 cycle pulse from the deframer or parser, trips the kill switch
+    input logic[31:0] dup_count,
+    input logic[31:0] msg_error_count,
     input logic order_fire // 1 cycle pulse from trade_signal
 );
 
@@ -92,6 +95,9 @@ module top_csr #(
     localparam logic[5:0] REG_PACKET_LATENCY = 6'h16; // R; cycles, packet from start to fire
     localparam logic[5:0] REG_SYMBOL_STATE = 6'h17; // R; [7:0]=last H state ('T'/'H'/'P'/'Q', 0 = no H yet) [8]=Nasdaq op halt [9]=allowed to trade
     // REG_CONTROL [3]=R; disarmed by a fire
+    // REG_CONTROL [4]=R; disarmed by a packet or msg whose framing broke
+    localparam logic[5:0] REG_DUP_COUNT = 6'h18; // R; packets dropped as repeats
+    localparam logic[5:0] REG_MSG_ERROR_COUNT = 6'h19; // R; msgs dropped because their type or length didn't match
     // REG_SYMBOL_STATE [10]=book ok (no miss, overflow or collision since reset)
     localparam logic[1:0] RESP_OKAY = 2'b00; // response code (tell master whether it worked)
 
@@ -123,6 +129,10 @@ module top_csr #(
     // exchange we can't tell new liquidity from liquidity we already went after, so the same order never goes out twice
     logic fire_tripped;
 
+    // HI = disarmed by broken framing. a truncated packet loses msgs without the next seq showing a gap,
+    // so the gap check alone never sees it
+    logic frame_tripped;
+
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             aw_held <= '0;
@@ -140,6 +150,7 @@ module top_csr #(
             cfg_stock_locate <= '0;
             gap_tripped <= '0;
             fire_tripped <= '0;
+            frame_tripped <= '0;
         end
         else begin
             if (s_axi_awvalid && s_axi_awready) begin
@@ -158,6 +169,7 @@ module top_csr #(
                         if (w_data[0]) begin
                             gap_tripped <= '0; // re-arming = software saying the book is good to trade on again
                             fire_tripped <= '0;
+                            frame_tripped <= '0;
                         end
                     end
                     REG_TRIGGER_PRICE: begin
@@ -194,6 +206,10 @@ module top_csr #(
                 cfg_armed <= '0;
                 gap_tripped <= 1'b1;
             end
+            if (frame_error) begin
+                cfg_armed <= '0;
+                frame_tripped <= 1'b1;
+            end
             // after the write commit so a fire in the same cycle as a re-arm still wins
             if (order_fire) begin
                 cfg_armed <= '0;
@@ -221,7 +237,7 @@ module top_csr #(
                 ar_index <= read_index;
                 case (read_index)
                     REG_CONTROL: begin
-                        s_axi_rdata <= {28'd0, fire_tripped, gap_tripped, cfg_side, cfg_armed};
+                        s_axi_rdata <= {27'd0, frame_tripped, fire_tripped, gap_tripped, cfg_side, cfg_armed};
                     end
                     REG_TRIGGER_PRICE: begin
                         s_axi_rdata <= cfg_trigger_price;
@@ -283,6 +299,12 @@ module top_csr #(
                     REG_PACKET_LATENCY: begin
                         s_axi_rdata <= packet_latency_cycles;
                     end
+                    REG_DUP_COUNT: begin
+                        s_axi_rdata <= dup_count;
+                    end
+                    REG_MSG_ERROR_COUNT: begin
+                        s_axi_rdata <= msg_error_count;
+                    end
                     REG_SYMBOL_STATE: begin
                         s_axi_rdata <= {21'd0, book_ok, symbol_trading, nasdaq_op_halted, trading_state};
                     end
@@ -324,6 +346,10 @@ module top_csr #(
         @(posedge clk) disable iff (!rst_n)
         order_fire |=> !cfg_armed
     ) else $error("a fire didn't disarm");
+    assert property(
+        @(posedge clk) disable iff (!rst_n)
+        frame_error |=> !cfg_armed
+    ) else $error("broken framing didn't disarm");
     // config only changes when software writes it (armed can also drop on a gap or a fire)
     assert property(
         @(posedge clk) disable iff (!rst_n)

@@ -430,6 +430,28 @@ static constexpr SkipType SKIP_TYPES[] = {
 };
 static constexpr size_t NUM_SKIP_TYPES = sizeof(SKIP_TYPES) / sizeof(SKIP_TYPES[0]);
 
+// length of an ITCH 5.0 msg from its type byte, 0 = not an ITCH type
+static inline size_t itch_msg_len(uint8_t type){
+    switch (type){
+        case 'A': return ORDER_ADD_LEN;
+        case 'F': return ORDER_ADD_MPID_LEN;
+        case 'E': return ORDER_EXECUTED_LEN;
+        case 'C': return ORDER_EXECUTED_PRICE_LEN;
+        case 'X': return ORDER_CANCEL_LEN;
+        case 'D': return ORDER_DELETE_LEN;
+        case 'U': return ORDER_REPLACE_LEN;
+        case 'H': return TRADING_ACTION_LEN;
+        case 'h': return OPERATIONAL_HALT_LEN;
+        default: break;
+    }
+    for (size_t i = 0; i < NUM_SKIP_TYPES; i++){
+        if ((uint8_t)SKIP_TYPES[i].type == type){
+            return SKIP_TYPES[i].len;
+        }
+    }
+    return 0;
+}
+
 // body is random bytes ON PURPOSE so some of them look like type codes ('A', 'D', ...)
 // the parser has to skip by length, not get fooled into thinking a new message started
 static inline void build_skip_msg(uint8_t *dest, const SkipType &t)

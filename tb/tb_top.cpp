@@ -34,6 +34,9 @@ static constexpr uint32_t REG_BEST_BID_PRICE = 0x20;
 static constexpr uint32_t REG_BEST_ASK_PRICE = 0x28;
 static constexpr uint32_t REG_PACKET_COUNT = 0x38;
 static constexpr uint32_t REG_MISS_COUNT = 0x40;
+static constexpr uint32_t REG_BEST_BID_SHARES = 0x24;
+static constexpr uint32_t REG_DUP_COUNT = 0x60;
+static constexpr uint32_t REG_MSG_ERROR_COUNT = 0x64;
 
 static uint64_t sim_time = 0;
 
@@ -1151,6 +1154,106 @@ static void test_no_fire_on_emptied_top(){
     delete dut;
 }
 
+// A/B feeds: every packet shows up twice on purpose, the 2nd copy must not touch the book
+static void test_ab_duplicate_end2end(){
+    std::printf("TEST12: a repeated packet (A/B feed) doesn't change the book twice\n");
+    Vtop *dut = fresh_dut();
+
+    preload(dut, false, true, 1230500, 100, 1000, 50);
+    push_trading_state(dut, 1, 'T');
+
+    OrderAdd bid;
+    bid.stock_locate = 1;
+    bid.tracking_num = 1;
+    bid.timestamp = 1000;
+    bid.order_ref_num = 100;
+    bid.is_buy = true;
+    bid.shares = 500;
+    bid.stock = "AAPL";
+    bid.price = 1230000;
+
+    uint8_t a_msg[ORDER_ADD_LEN];
+    uint8_t packet[128];
+    size_t n = MOLD_HEADER_LEN;
+    build_order_add(a_msg, bid);
+    n += build_mold_msg(&packet[n], a_msg, ORDER_ADD_LEN);
+    build_mold_header(&packet[0], 2, 1);
+    push_packet(dut, packet, n); // A side
+    push_packet(dut, packet, n); // B side, same packet
+
+    check(axi_read(dut, REG_BEST_BID_SHARES), 500, "500 at the bid, not 1000");
+    check(axi_read(dut, REG_DUP_COUNT), 1, "1 repeat dropped");
+    check(dut->gap_count, 0, "not a gap");
+    check(axi_read(dut, REG_SYMBOL_STATE) >> 10, 1, "book still ok");
+
+    dut->final();
+    delete dut;
+}
+
+// a packet that ends mid msg loses its later msgs, and the next packet's seq won't show it
+static void test_truncated_packet_disarms(){
+    std::printf("TEST13: a packet cut off mid msg disarms, so nothing fires on what came after\n");
+    Vtop *dut = fresh_dut();
+
+    preload(dut, true, true, 1230500, 100, 1000, 50); // buy 100 if the ask is 123.05 or better
+    push_trading_state(dut, 1, 'T');
+
+    OrderAdd bid;
+    bid.stock_locate = 1;
+    bid.tracking_num = 1;
+    bid.timestamp = 1000;
+    bid.order_ref_num = 100;
+    bid.is_buy = true;
+    bid.shares = 500;
+    bid.stock = "AAPL";
+    bid.price = 1230000;
+    OrderAdd ask = bid;
+    ask.is_buy = false;
+    ask.order_ref_num = 200;
+    ask.shares = 300;
+    ask.price = 1240000;
+
+    uint8_t a_msg[ORDER_ADD_LEN];
+    uint8_t packet[256];
+    size_t n = MOLD_HEADER_LEN;
+    build_order_add(a_msg, bid);
+    n += build_mold_msg(&packet[n], a_msg, ORDER_ADD_LEN);
+    build_order_add(a_msg, ask);
+    n += build_mold_msg(&packet[n], a_msg, ORDER_ADD_LEN);
+    build_mold_header(&packet[0], 2, 2);
+    push_packet(dut, packet, n - 10); // the 2nd add loses its last 10 bytes
+    check(axi_read(dut, REG_CONTROL), 0x12, "disarmed, [4] says broken framing did it");
+    check(axi_read(dut, REG_MSG_ERROR_COUNT), 1, "the cut add was dropped, not parsed");
+
+    // seq 4: an ask at the trigger would fire if we were still armed
+    n = MOLD_HEADER_LEN;
+    ask.order_ref_num = 201;
+    ask.price = 1230500;
+    build_order_add(a_msg, ask);
+    n += build_mold_msg(&packet[n], a_msg, ORDER_ADD_LEN);
+    build_mold_header(&packet[0], 4, 1);
+    push_packet(dut, packet, n);
+    check(dut->fire_count, 0, "no fire after the broken packet");
+    check(axi_read(dut, REG_BEST_ASK_PRICE), 1230500, "the next packet still parsed fine");
+    dut->final();
+    delete dut;
+
+    // the packet frames fine, but 1 msg's MoldUDP length doesn't match its ITCH type (only the parser can see that)
+    dut = fresh_dut();
+    preload(dut, true, true, 1230500, 100, 1000, 50);
+    push_trading_state(dut, 1, 'T');
+    n = MOLD_HEADER_LEN;
+    build_order_add(a_msg, bid);
+    n += build_mold_msg(&packet[n], a_msg, ORDER_ADD_LEN - 4); // says 32B, an A is 36
+    build_mold_header(&packet[0], 2, 1);
+    push_packet(dut, packet, n);
+    check(axi_read(dut, REG_CONTROL), 0x12, "a bad msg disarms too");
+    check(axi_read(dut, REG_MSG_ERROR_COUNT), 1, "the parser dropped it");
+    check(axi_read(dut, REG_BEST_BID_PRICE), 0, "and it never reached the book");
+    dut->final();
+    delete dut;
+}
+
 int main(int argc, char **argv){
     Verilated::commandArgs(argc, argv);
 
@@ -1165,6 +1268,8 @@ int main(int argc, char **argv){
     test_book_not_ok_never_fires();
     test_one_shot_end2end();
     test_no_fire_on_emptied_top();
+    test_ab_duplicate_end2end();
+    test_truncated_packet_disarms();
 
     std::printf("\n%s (Failures: %d)\n",
                 failures ? "FAILED" : "PASSED", failures);

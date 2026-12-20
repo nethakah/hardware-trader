@@ -1,15 +1,17 @@
 # Hardware Trader (Nasdaq)
 An FPGA trading pipeline for Nasdaq TotalView-ITCH 5.0 on a Xilinx ZCU104. Market data goes in, the order book gets rebuilt in hardware, and a preloaded order fires when the book hits the thresholds software set. Software only sets those thresholds and reads counters over AXI-Lite. Every trading decision happens in the fabric.
 
-It decides in 8 cycles at 240 MHz (33.3 ns), from the last byte of an ITCH message to the order firing.
+It decides in 8 cycles at 240 MHz (33.3 ns), from the last byte of an ITCH message to the order firing. The end goal is a trading system that's formally verified, not just simulated.
 
 ## How it works
 ![datapath](docs/datapath.png)
 
+Green wires are status (an FSM branches on them), yellow are control (an FSM drives them), black is data.
+
 1. Packets come out of DDR4 through an AXI-DMA on a 100 MHz clock.
 2. An async FIFO moves them over to the 240 MHz core clock.
-3. The deframer strips the MoldUDP64 header and checks sequence numbers. A gap means lost packets, so it disarms.
-4. The parser turns ITCH bytes into 1 message struct. It knows the length of all 23 types, so it can skip the ones that don't matter and stay aligned.
+3. The deframer strips the MoldUDP64 header and checks sequence numbers, so every message gets applied exactly once. A repeated packet (UDP, or A/B feeds) gets dropped, and a gap means lost packets, so it disarms. It marks the last byte of every message for the parser.
+4. The parser turns ITCH bytes into 1 message struct. A message only goes through when its type's length and that boundary agree, so 1 bad byte can only cost 1 message.
 5. The order book tracks every order for 1 symbol. L3 is a hash table of orders (1024 buckets, 4 wide, all 4 checked at once). L2 is a price ladder per side, indexed by tick. L1 is the best bid and ask.
 6. trade_signal fires the preloaded order when price, size and spread are all good and nothing says stop.
 7. top_csr is the register file the ARM cores read and write.
@@ -17,12 +19,12 @@ It decides in 8 cycles at 240 MHz (33.3 ns), from the last byte of an ITCH messa
 ## When it won't fire
 Anything uncertain counts as a no:
 - No H 'T' for the symbol yet, or it's halted (H, or Nasdaq's own h).
-- There was a sequence gap. Software has to look and re-arm.
+- There was a sequence gap, or a packet or message whose framing broke (a truncated packet loses messages without showing a gap). Software has to look and re-arm.
 - The book lost an order (a miss, a full bucket or a ladder collision). Only a reset fixes that.
 - It already fired. Every fire disarms until software re-arms, until there's a real risk gate.
 
 ## State machines
-Each arc is condition / outputs, and only moves on a tvalid & tready handshake. Green is status (datapath to FSM), yellow is control (FSM to datapath).
+Each arc is condition / outputs, and only moves on a tvalid & tready handshake.
 
 ![moldudp_deframer FSM](docs/deframer_fsm.png)
 
@@ -49,7 +51,7 @@ Each arc is condition / outputs, and only moves on a tvalid & tready handshake. 
 - [x] Running on ZCU104 over AXI-DMA
 - [x] Replay a real Nasdaq day through the RTL in Verilator
 - [x] Multi-symbol sizing on a real day (symbols x levels x spare slots vs on-chip memory and DRAM traffic)
-- [ ] Deframer and parser hardening (drop old or duplicate packets, full rate, resync on every msg boundary)
+- [x] Deframer and parser hardening (drop old or duplicate packets, full rate, resync on every msg boundary)
 - [ ] Formal proofs of the SVAs (SymbiYosys or JasperGold)
 - [ ] L3 into URAM and a bigger ladder (a real day peaks at 37,068 orders and 4,227 levels a side in one symbol)
 - [ ] Multi-symbol: the busiest 100 symbols, top 25 levels each on chip, the rest in DRAM

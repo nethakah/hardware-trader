@@ -15,6 +15,11 @@ verilator --cc --exe --build -j 0  --assert +define+SIM --top-module moldudp_def
 static int failures = 0;
 static constexpr int RESET_CYCLES = 5;
 
+// m_axis_tlast of every byte that came out (same index as out[]), and frame_error pulses seen
+static uint8_t out_last[8192];
+static int frame_errors = 0;
+static int cycles_run = 0;
+
 static void check(uint64_t actual, uint64_t expected, const char *name){
     REQUIRES(name != nullptr);
     //
@@ -52,6 +57,8 @@ static void reset (Vmoldudp_deframer *dut){
 
     dut->rst_n = 1;
     tick(dut);
+    frame_errors = 0;
+    cycles_run = 0;
 
     //
     ENSURES(dut->rst_n == 1);
@@ -79,11 +86,14 @@ static void feed_byte(
         dut->eval();
         bool accepted = dut->s_axis_tready;
         if (dut->m_axis_tvalid && dut->m_axis_tready){
+            out_last[*out_len] = dut->m_axis_tlast;
             out[*out_len] = dut->m_axis_tdata;
             (*out_len)++;
         }
         
         tick(dut);
+        cycles_run++;
+        frame_errors += dut->frame_error;
         if (accepted){
             return;
         }
@@ -109,10 +119,12 @@ static void drain(
     for (int i = 0; i < cycles; i++){
         dut->eval();
         if (dut->m_axis_tvalid && dut->m_axis_tready){
+            out_last[*out_len] = dut->m_axis_tlast;
             out[*out_len] = dut->m_axis_tdata;
             (*out_len)++;
         }
         tick(dut);
+        frame_errors += dut->frame_error;
     }
 }
 
@@ -380,6 +392,300 @@ static void test_heartbeat_with_extra(Vmoldudp_deframer *dut){
     }
     drain(dut, out, &out_len);
     check(dut->packet_error, 1, "packet_error");
+    check(frame_errors, 1, "frame_error pulse");
+
+    // the 3 extra bytes can't be read as the next header
+    OrderDelete del;
+    del.stock_locate = 1;
+    del.tracking_num = 1;
+    del.timestamp = 1000;
+    del.order_ref_num = 100;
+    uint8_t itch_d[ORDER_DELETE_LEN];
+    build_order_delete(itch_d, del);
+    feed_packet(dut, 1000, 1, itch_d, ORDER_DELETE_LEN, 1, out, &out_len);
+    drain(dut, out, &out_len);
+    check(out_len, ORDER_DELETE_LEN, "next packet's msg comes out");
+}
+
+// 4 different D's (refs 100-103), so it's clear which msgs came out
+static void build_d(uint8_t *dest, uint64_t ref){
+    OrderDelete del;
+    del.stock_locate = 1;
+    del.tracking_num = 1;
+    del.timestamp = 1000;
+    del.order_ref_num = ref;
+    build_order_delete(dest, del);
+}
+
+// packet of D's with the given refs, tlast on its last byte unless cut_at says to end early
+static size_t build_d_packet(uint8_t *packet, uint64_t sequence, uint16_t msg_count, const uint64_t *refs, int msgs){
+    build_mold_header(&packet[0], sequence, msg_count);
+    size_t n = MOLD_HEADER_LEN;
+    for (int m = 0; m < msgs; m++){
+        uint8_t d[ORDER_DELETE_LEN];
+        build_d(d, refs[m]);
+        n += build_mold_msg(&packet[n], d, ORDER_DELETE_LEN);
+    }
+    return n;
+}
+
+static void feed_bytes(Vmoldudp_deframer *dut, const uint8_t *p, size_t n, uint8_t *out, size_t *out_len){
+    for (size_t i = 0; i < n; i++){
+        feed_byte(dut, p[i], i == n-1, out, out_len);
+    }
+}
+
+// the ref of the k-th D in out (refs sit at offset 11 of each 19B msg)
+static uint64_t out_ref(const uint8_t *out, int k){
+    uint64_t r = 0;
+    for (int i = 0; i < 8; i++){
+        r = (r << 8) | out[k*ORDER_DELETE_LEN + 11 + i];
+    }
+    return r;
+}
+
+// UDP can deliver a packet twice, and with A/B feeds every packet shows up twice on purpose
+// a repeat has to be dropped, not counted as a gap or applied again
+static void test_duplicate_packet(Vmoldudp_deframer *dut){
+    std::printf("TESTING: a repeated packet is dropped (not a gap, not applied twice)\n");
+    reset(dut);
+
+    uint8_t out[8192], p[256];
+    size_t out_len = 0, n;
+    uint64_t refs[2] = {100, 101};
+    n = build_d_packet(p, 1000, 2, refs, 2);
+    feed_bytes(dut, p, n, out, &out_len);
+    feed_bytes(dut, p, n, out, &out_len); // the exact same packet again
+    uint64_t r3[1] = {102};
+    n = build_d_packet(p, 1002, 1, r3, 1);
+    feed_bytes(dut, p, n, out, &out_len);
+    drain(dut, out, &out_len);
+
+    check(out_len, ORDER_DELETE_LEN*3, "3 msgs out, the repeat's 2 aren't");
+    check(dut->dup_count, 1, "dup_count");
+    check(dut->gap_count, 0, "no gap");
+    check(dut->packet_count, 3, "all 3 packets counted");
+    check(frame_errors, 0, "a repeat isn't a framing error");
+    if (out_len == ORDER_DELETE_LEN*3){
+        check(out_ref(out, 2), 102, "the msg after the repeat is the new one");
+    }
+}
+
+// an older packet showing up late (reordered) gets dropped too
+static void test_old_packet_late(Vmoldudp_deframer *dut){
+    std::printf("TESTING: an older packet arriving late is dropped\n");
+    reset(dut);
+
+    uint8_t out[8192], p[256];
+    size_t out_len = 0, n;
+    uint64_t a[1] = {100}, b[1] = {101};
+    n = build_d_packet(p, 1000, 1, a, 1);
+    feed_bytes(dut, p, n, out, &out_len);
+    n = build_d_packet(p, 1001, 1, b, 1);
+    feed_bytes(dut, p, n, out, &out_len);
+    n = build_d_packet(p, 1000, 1, a, 1);
+    feed_bytes(dut, p, n, out, &out_len);
+    drain(dut, out, &out_len);
+
+    check(out_len, ORDER_DELETE_LEN*2, "only 2 msgs out");
+    check(dut->dup_count, 1, "dup_count");
+    check(dut->gap_count, 0, "no gap");
+}
+
+// a packet that starts before expected but runs past it: skip what we have, keep the rest
+static void test_partial_overlap(Vmoldudp_deframer *dut){
+    std::printf("TESTING: a packet that overlaps what we've seen only passes the new msgs\n");
+    reset(dut);
+
+    uint8_t out[8192], p[256];
+    size_t out_len = 0, n;
+    uint64_t first[2] = {100, 101};
+    n = build_d_packet(p, 1000, 2, first, 2);
+    feed_bytes(dut, p, n, out, &out_len);
+    uint64_t second[3] = {101, 102, 103}; // seq 1001-1003, 1001 already applied
+    n = build_d_packet(p, 1001, 3, second, 3);
+    feed_bytes(dut, p, n, out, &out_len);
+    drain(dut, out, &out_len);
+
+    check(out_len, ORDER_DELETE_LEN*4, "4 msgs out, 101 only once");
+    if (out_len == ORDER_DELETE_LEN*4){
+        for (int k = 0; k < 4; k++){
+            check(out_ref(out, k), 100 + k, "msgs in order, each once");
+        }
+    }
+    check(dut->dup_count, 0, "not a full repeat");
+    check(dut->gap_count, 0, "no gap");
+
+    // and the expected seq moved to 1004
+    uint64_t next[1] = {104};
+    n = build_d_packet(p, 1004, 1, next, 1);
+    feed_bytes(dut, p, n, out, &out_len);
+    drain(dut, out, &out_len);
+    check(dut->gap_count, 0, "1004 is next, no gap");
+}
+
+// a heartbeat that's behind (reordered) says nothing new
+static void test_stale_heartbeat(Vmoldudp_deframer *dut){
+    std::printf("TESTING: an old heartbeat isn't a gap\n");
+    reset(dut);
+
+    uint8_t out[8192], p[256];
+    size_t out_len = 0, n;
+    uint64_t r[2] = {100, 101};
+    n = build_d_packet(p, 1000, 2, r, 2);
+    feed_bytes(dut, p, n, out, &out_len);
+    n = build_d_packet(p, 1001, 0, r, 0); // heartbeat says 1001, we're already at 1002
+    feed_bytes(dut, p, n, out, &out_len);
+    uint64_t r2[1] = {102};
+    n = build_d_packet(p, 1002, 1, r2, 1);
+    feed_bytes(dut, p, n, out, &out_len);
+    drain(dut, out, &out_len);
+
+    check(dut->gap_count, 0, "no gap");
+    check(dut->gap_detected, 0, "no gap pulse");
+    check(out_len, ORDER_DELETE_LEN*3, "3 msgs out");
+}
+
+// a msg length of 0 can't be right, and nothing after it in the packet can be trusted
+static void test_len_zero(Vmoldudp_deframer *dut){
+    std::printf("TESTING: msg length 0 drops the rest of the packet, the next one is fine\n");
+    reset(dut);
+
+    uint8_t out[8192], p[256];
+    size_t out_len = 0;
+    build_mold_header(&p[0], 1000, 2);
+    size_t n = MOLD_HEADER_LEN;
+    p[n++] = 0;
+    p[n++] = 0; // length 0
+    uint8_t d[ORDER_DELETE_LEN];
+    build_d(d, 100);
+    n += build_mold_msg(&p[n], d, ORDER_DELETE_LEN);
+    feed_bytes(dut, p, n, out, &out_len);
+
+    uint64_t r[1] = {101};
+    n = build_d_packet(p, 1002, 1, r, 1);
+    feed_bytes(dut, p, n, out, &out_len);
+    drain(dut, out, &out_len);
+
+    check(dut->packet_error, 1, "packet_error");
+    check(frame_errors, 1, "frame_error pulse");
+    check(out_len, ORDER_DELETE_LEN, "only the next packet's msg");
+    if (out_len == ORDER_DELETE_LEN){
+        check(out_ref(out, 0), 101, "and it's intact");
+    }
+}
+
+// a packet cut off in the middle of a msg: the parser gets tlast early (so it drops the msg) and the next packet frames
+static void test_truncated_mid_msg(Vmoldudp_deframer *dut){
+    std::printf("TESTING: packet cut off mid msg ends that msg with tlast, next packet is fine\n");
+    reset(dut);
+
+    uint8_t out[8192], p[256];
+    size_t out_len = 0;
+    uint64_t r[1] = {100};
+    size_t full = build_d_packet(p, 1000, 1, r, 1);
+    size_t cut = MOLD_HEADER_LEN + 2 + 10; // header, length, 10 of the D's 19 bytes
+    (void)full;
+    feed_bytes(dut, p, cut, out, &out_len);
+    drain(dut, out, &out_len);
+    check(out_len, 10, "the 10 bytes that came in");
+    check(out_len >= 10 && out_last[9], 1, "tlast on the last one");
+    check(frame_errors, 1, "frame_error pulse");
+
+    out_len = 0;
+    uint64_t r2[1] = {101};
+    size_t n = build_d_packet(p, 1001, 1, r2, 1);
+    feed_bytes(dut, p, n, out, &out_len);
+    drain(dut, out, &out_len);
+    check(out_len, ORDER_DELETE_LEN, "next packet's msg");
+    if (out_len == ORDER_DELETE_LEN){
+        check(out_ref(out, 0), 101, "intact");
+    }
+}
+
+// bytes after a packet's last msg aren't a header
+static void test_extra_after_last_msg(Vmoldudp_deframer *dut){
+    std::printf("TESTING: bytes after the last msg are dropped, next packet is fine\n");
+    reset(dut);
+
+    uint8_t out[8192], p[256];
+    size_t out_len = 0;
+    uint64_t r[1] = {100};
+    size_t n = build_d_packet(p, 1000, 1, r, 1);
+    for (int i = 0; i < 5; i++){
+        p[n++] = 'S';
+    }
+    feed_bytes(dut, p, n, out, &out_len);
+    uint64_t r2[1] = {101};
+    n = build_d_packet(p, 1001, 1, r2, 1);
+    feed_bytes(dut, p, n, out, &out_len);
+    drain(dut, out, &out_len);
+
+    check(frame_errors, 1, "frame_error pulse");
+    check(out_len, ORDER_DELETE_LEN*2, "both msgs");
+    if (out_len == ORDER_DELETE_LEN*2){
+        check(out_ref(out, 1), 101, "second packet's msg intact");
+    }
+}
+
+// tlast in the middle of the header
+static void test_short_header(Vmoldudp_deframer *dut){
+    std::printf("TESTING: packet that ends inside the header, next packet is fine\n");
+    reset(dut);
+
+    uint8_t out[8192], p[256];
+    size_t out_len = 0;
+    uint64_t r[1] = {100};
+    build_d_packet(p, 1000, 1, r, 1);
+    feed_bytes(dut, p, 15, out, &out_len); // ends in the seq field
+    size_t n = build_d_packet(p, 1000, 1, r, 1);
+    feed_bytes(dut, p, n, out, &out_len);
+    drain(dut, out, &out_len);
+
+    check(frame_errors, 1, "frame_error pulse");
+    check(out_len, ORDER_DELETE_LEN, "next packet's msg");
+    check(dut->packet_count, 1, "only 1 full header");
+}
+
+// the parser resyncs on every msg boundary, so it needs tlast on each msg's last byte
+static void test_msg_tlast(Vmoldudp_deframer *dut){
+    std::printf("TESTING: tlast on the last byte of every msg\n");
+    reset(dut);
+
+    uint8_t out[8192], p[256];
+    size_t out_len = 0;
+    uint64_t r[3] = {100, 101, 102};
+    size_t n = build_d_packet(p, 1000, 3, r, 3);
+    feed_bytes(dut, p, n, out, &out_len);
+    drain(dut, out, &out_len);
+
+    check(out_len, ORDER_DELETE_LEN*3, "3 msgs");
+    int lasts = 0, wrong = 0;
+    for (size_t i = 0; i < out_len; i++){
+        bool should = ((i + 1) % ORDER_DELETE_LEN) == 0;
+        lasts += out_last[i];
+        wrong += (out_last[i] != should);
+    }
+    check(lasts, 3, "3 tlasts");
+    check(wrong, 0, "each on a msg's last byte");
+}
+
+// 1 byte per cycle: a 200B msg shouldn't take 400 cycles
+static void test_full_rate(Vmoldudp_deframer *dut){
+    std::printf("TESTING: 1 payload byte per cycle\n");
+    reset(dut);
+
+    uint8_t out[8192], p[256];
+    size_t out_len = 0;
+    build_mold_header(&p[0], 1000, 1);
+    size_t n = MOLD_HEADER_LEN;
+    uint8_t msg[200];
+    for (int i = 0; i < 200; i++){
+        msg[i] = (uint8_t)i;
+    }
+    n += build_mold_msg(&p[n], msg, 200);
+    feed_bytes(dut, p, n, out, &out_len);
+    check(cycles_run, (int)n, "every byte in on its own cycle, no stalls");
 }
 
 int main(int argc, char **argv){
@@ -393,6 +699,16 @@ int main(int argc, char **argv){
     test_end_of_session(dut);
     test_truncated_after_header(dut);
     test_heartbeat_with_extra(dut);
+    test_duplicate_packet(dut);
+    test_old_packet_late(dut);
+    test_partial_overlap(dut);
+    test_stale_heartbeat(dut);
+    test_len_zero(dut);
+    test_truncated_mid_msg(dut);
+    test_extra_after_last_msg(dut);
+    test_short_header(dut);
+    test_msg_tlast(dut);
+    test_full_rate(dut);
 
     std::printf("\n%s (Failures: %d)\n",
                 failures ? "FAILED" : "PASSED", failures);

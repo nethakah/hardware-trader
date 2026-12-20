@@ -90,6 +90,11 @@ module top
     // deframer to parser
     logic[7:0] deframer_tdata;
     logic deframer_tvalid;
+    logic deframer_tlast;
+    logic deframer_frame_error;
+    logic[31:0] dup_count;
+    logic parser_msg_error;
+    logic[31:0] msg_error_count;
     logic deframer_tready;
 
     // parser to orderbook
@@ -217,6 +222,9 @@ module top
         .symbol_trading(symbol_trading),
         .book_ok(book_ok),
         .gap_detected(gap_detected),
+        .frame_error(deframer_frame_error || parser_msg_error),
+        .dup_count(dup_count),
+        .msg_error_count(msg_error_count),
         .order_fire(order_fire)
     );
 
@@ -272,6 +280,7 @@ module top
         // out (ITCH bytes to parser)
         .m_axis_tdata(deframer_tdata),
         .m_axis_tvalid(deframer_tvalid),
+        .m_axis_tlast(deframer_tlast),
         // in (backpressure from parser)
         .m_axis_tready(deframer_tready),
 
@@ -280,7 +289,9 @@ module top
         .gap_detected(gap_detected),
         .gap_count(gap_count),
         .packet_error(packet_error),
-        .packet_count(packet_count)
+        .packet_count(packet_count),
+        .frame_error(deframer_frame_error),
+        .dup_count(dup_count)
     );
 
     /*
@@ -293,6 +304,7 @@ module top
         // in (itch bytes from deframer)
         .s_axis_tdata(deframer_tdata),
         .s_axis_tvalid(deframer_tvalid),
+        .s_axis_tlast(deframer_tlast),
         // out (backpressure to deframer)
         .s_axis_tready(deframer_tready),
 
@@ -300,7 +312,10 @@ module top
         .m_axis_tdata(parser_tdata),
         .m_axis_tvalid(parser_tvalid),
         // in (backpressure fromm book)
-        .m_axis_tready(parser_tready)
+        .m_axis_tready(parser_tready),
+
+        .msg_error(parser_msg_error),
+        .msg_error_count(msg_error_count)
     );
 
     /*

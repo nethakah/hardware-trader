@@ -17,6 +17,18 @@ static constexpr int TDATA_WORDS = 15; // 480b = 15 words * 32 bits
 
 static int failures = 0;
 
+// tlast the way the deframer sends it: on the last byte of every msg (it knows from MoldUDP's length field)
+// a byte that isn't an ITCH type counts as a 1 byte msg
+static size_t msg_left = 0;
+static bool next_tlast(uint8_t b){
+    if (msg_left == 0){
+        size_t len = itch_msg_len(b);
+        msg_left = (len == 0) ? 1 : len;
+    }
+    msg_left--;
+    return msg_left == 0;
+}
+
 static void tick(Vitch_parser *dut){
     REQUIRES(dut != nullptr);
     //
@@ -31,6 +43,7 @@ static void tick(Vitch_parser *dut){
 }
 
 static void reset(Vitch_parser *dut){
+    msg_left = 0;
     REQUIRES(dut != nullptr);
     //
     
@@ -198,6 +211,7 @@ static int push_byte(
     
     dut->s_axis_tdata = b;
     dut->s_axis_tvalid = 1;
+    dut->s_axis_tlast = next_tlast(b);
 
     if (msg_out != nullptr){
         *msg_out = false;
@@ -240,6 +254,7 @@ static void feed_byte(
 
     dut->s_axis_tdata = b;
     dut->s_axis_tvalid = 1;
+    dut->s_axis_tlast = next_tlast(b);
     *got_msg = false;
 
     for (int wait = 0; wait < max_wait; wait++){
@@ -1052,10 +1067,14 @@ static void test_backpressure(Vitch_parser *dut){
     del.timestamp = 3000;
     del.order_ref_num = 100;
 
-    uint8_t stream[ORDER_ADD_LEN+ORDER_EXECUTED_LEN+ORDER_DELETE_LEN];
+    // 4 msgs: the skid holds 2 and the FSM 1, so the 4th is what has to wait on input
+    OrderDelete del2 = del;
+    del2.order_ref_num = 101;
+    uint8_t stream[ORDER_ADD_LEN+ORDER_EXECUTED_LEN+2*ORDER_DELETE_LEN];
     build_order_add(&stream[0], add);
     build_order_executed(&stream[ORDER_ADD_LEN], exc);
     build_order_delete(&stream[ORDER_ADD_LEN+ORDER_EXECUTED_LEN], del);
+    build_order_delete(&stream[ORDER_ADD_LEN+ORDER_EXECUTED_LEN+ORDER_DELETE_LEN], del2);
 
     // downstream should refuse everything from the start
     // parser should consume bytes until skid buffer fills, then stall input
@@ -1067,51 +1086,56 @@ static void test_backpressure(Vitch_parser *dut){
         uint64_t order_ref;
         uint32_t shares;
     };
-    CapturedMsg captured[3]; //1 slot per msg we expect
+    CapturedMsg captured[4]; //1 slot per msg we expect
     int num_captured = 0;
 
     bool upstream_stalled = false;
     bool tvalid_held = false;
 
+    // every handoff gets counted cycle by cycle, since after the release 2 msgs can leave while 1 byte waits
     for (size_t i = 0; i < sizeof(stream); i++){
-        // release backpressure near end to check both stall and recovery
-        if (i == sizeof(stream) - 10){
-            dut->m_axis_tready = 1;
+        dut->s_axis_tdata = stream[i];
+        dut->s_axis_tvalid = 1;
+        dut->s_axis_tlast = next_tlast(stream[i]);
+        bool accepted = false;
+        for (int wait = 0; wait < 100 && !accepted; wait++){
+            dut->eval();
+            // did parser refuse input?
+            if (!dut->s_axis_tready){
+                upstream_stalled = true;
+            }
+            // if output valid but not accepted then tvalid stays HI next cycle
+            if (dut->m_axis_tvalid && !dut->m_axis_tready){
+                tvalid_held = true;
+            }
+            // release backpressure once the input has stalled, to check both the stall and the recovery
+            if (upstream_stalled){
+                dut->m_axis_tready = 1;
+                dut->eval();
+            }
+            if (dut->m_axis_tvalid && dut->m_axis_tready && num_captured < 4){
+                captured[num_captured].msg_type = get_msg_type(dut);
+                captured[num_captured].order_ref = get_order_ref(dut);
+                captured[num_captured].shares = get_shares(dut);
+                num_captured++;
+            }
+            accepted = dut->s_axis_tready;
+            tick(dut);
         }
-
-        // did parser refuse input?
-        dut->eval();
-        if (!dut->s_axis_tready){
-            upstream_stalled = true;
-        }
-
-        // if output valid but not accepted then tvalid stays HI next cycle
-        if (dut->m_axis_tvalid && !dut->m_axis_tready){
-            tvalid_held = true;
-        }
-
-        bool got = false;
-        uint8_t t = 0;
-        uint64_t r = 0;
-        uint32_t s = 0;
-
-        feed_byte(dut, stream[i], &got, &t, &r, &s);
-
-        if (got && num_captured<3){
-            captured[num_captured].msg_type = t;
-            captured[num_captured].order_ref = r;
-            captured[num_captured].shares = s;
-            num_captured++;
+        if (!accepted){
+            std::printf("FAILED: byte stalled for >100 cycles\n");
+            failures++;
+            break;
         }
     }
 
     // drain (tready=HI; stop input; collect leftovers)
     dut->m_axis_tready = 1;
     dut->s_axis_tvalid = 0; // no bytes left
-    for (int i = 0; i<20 && num_captured<3; i++){
+    for (int i = 0; i<20 && num_captured<4; i++){
         dut->eval();
 
-        if (dut->m_axis_tvalid && num_captured<3){
+        if (dut->m_axis_tvalid && num_captured<4){
             captured[num_captured].msg_type = get_msg_type(dut);
             captured[num_captured].order_ref = get_order_ref(dut);
             captured[num_captured].shares = get_shares(dut);
@@ -1122,11 +1146,11 @@ static void test_backpressure(Vitch_parser *dut){
     }
 
     // check nothing was lost despite stalling
-    check(num_captured, 3, "messages survived stall");
+    check(num_captured, 4, "messages survived stall");
     check(upstream_stalled, 1, "parser stalled input");
     check(tvalid_held, 1, "output held while stalled");
     
-    if (num_captured != 3) return;
+    if (num_captured != 4) return;
 
     check(captured[0].msg_type, MSG_ADD, "msg0type");
     check(captured[0].order_ref, add.order_ref_num, "msg0order_ref");
@@ -1138,6 +1162,9 @@ static void test_backpressure(Vitch_parser *dut){
 
     check(captured[2].msg_type, MSG_DEL, "msg2type");
     check(captured[2].order_ref, del.order_ref_num, "msg2order_ref");
+
+    check(captured[3].msg_type, MSG_DEL, "msg3type");
+    check(captured[3].order_ref, del2.order_ref_num, "msg3order_ref");
 
 }
 
@@ -1461,6 +1488,7 @@ static void test_random_stream(
 
         dut->s_axis_tdata = stream[i];
         dut->s_axis_tvalid = 1;
+        dut->s_axis_tlast = next_tlast(stream[i]);
 
         bool accepted = false;
         // a byte can legitimately wait out a whole stall, so the limit is the longest stall + 100
@@ -1493,6 +1521,161 @@ static void test_random_stream(
     delete[] expected;
 }
 
+// 1 byte with tlast forced, bypassing the tracker (for msgs whose boundary disagrees with their type)
+static int push_byte_last(Vitch_parser *dut, uint8_t b, bool last){
+    dut->s_axis_tdata = b;
+    dut->s_axis_tvalid = 1;
+    dut->s_axis_tlast = last ? 1 : 0;
+    for (int wait = 0; wait < 100; wait++){
+        dut->eval();
+        bool accepted = dut->s_axis_tready;
+        tick(dut);
+        if (accepted){
+            dut->s_axis_tvalid = 0;
+            dut->s_axis_tlast = 0;
+            return wait;
+        }
+    }
+    std::printf("FAILED: byte stalled\n");
+    failures++;
+    return -1;
+}
+
+static void push_bytes_last_at(Vitch_parser *dut, const uint8_t *p, size_t n, size_t last_at){
+    for (size_t i = 0; i < n; i++){
+        push_byte_last(dut, p[i], i == last_at);
+    }
+}
+
+// an unknown type gets skipped to its boundary, not byte by byte, so a real-looking msg inside it can't come out
+static void test_unknown_type_to_tlast(Vitch_parser *dut){
+    std::printf("TESTING: Boundary - an unknown type is dropped whole, even with a valid D inside it\n");
+    reset(dut);
+
+    OrderDelete del;
+    del.stock_locate = 1;
+    del.tracking_num = 1;
+    del.timestamp = 1000;
+    del.order_ref_num = 555;
+    uint8_t buf[1 + ORDER_DELETE_LEN];
+    buf[0] = 'Z';
+    build_order_delete(&buf[1], del);
+    push_bytes_last_at(dut, buf, sizeof(buf), sizeof(buf) - 1);
+    check(drain_count(dut), 0, "no fake D out of the Z");
+    check(dut->msg_error_count, 1, "counted as a bad msg");
+
+    del.order_ref_num = 556;
+    uint8_t d[ORDER_DELETE_LEN];
+    build_order_delete(d, del);
+    push_bytes_last_at(dut, d, ORDER_DELETE_LEN, ORDER_DELETE_LEN - 1);
+    if (wait_for_msg(dut) < 0){
+        std::printf("FAILED (no message emitted within timeout period)\n");
+        failures++;
+        return;
+    }
+    check(get_order_ref(dut), 556, "the next real D");
+}
+
+// a msg cut short (packet truncated): tlast comes before the type's length is up, the msg gets dropped
+static void test_tlast_early(Vitch_parser *dut){
+    std::printf("TESTING: Boundary - tlast before the msg's length is up drops it, next msg is clean\n");
+    reset(dut);
+
+    OrderAdd add;
+    add.stock_locate = 1;
+    add.tracking_num = 1;
+    add.timestamp = 1000;
+    add.order_ref_num = 600;
+    add.is_buy = true;
+    add.shares = 100;
+    add.stock = "AAPL";
+    add.price = 1500000;
+    uint8_t a[ORDER_ADD_LEN];
+    build_order_add(a, add);
+    push_bytes_last_at(dut, a, 20, 19); // only 20 of 36 bytes
+
+    OrderDelete del;
+    del.stock_locate = 1;
+    del.tracking_num = 1;
+    del.timestamp = 1000;
+    del.order_ref_num = 601;
+    uint8_t d[ORDER_DELETE_LEN];
+    build_order_delete(d, del);
+    push_bytes_last_at(dut, d, ORDER_DELETE_LEN, ORDER_DELETE_LEN - 1);
+
+    if (wait_for_msg(dut) < 0){
+        std::printf("FAILED (no message emitted within timeout period)\n");
+        failures++;
+        return;
+    }
+    check(get_msg_type(dut), MSG_DEL, "only the D comes out");
+    check(get_order_ref(dut), 601, "and it's intact");
+    check(drain_count(dut), 1, "nothing else");
+    check(dut->msg_error_count, 1, "the cut A counted as a bad msg");
+}
+
+// MoldUDP says a msg is longer than ITCH says its type is: can't trust it, drop it and resync at its tlast
+static void test_tlast_late(Vitch_parser *dut){
+    std::printf("TESTING: Boundary - a msg longer than its type is dropped, bytes after it aren't read as a new msg\n");
+    reset(dut);
+
+    OrderDelete del;
+    del.stock_locate = 1;
+    del.tracking_num = 1;
+    del.timestamp = 1000;
+    del.order_ref_num = 700;
+    uint8_t buf[ORDER_DELETE_LEN + 3];
+    build_order_delete(buf, del);
+    buf[ORDER_DELETE_LEN] = 'A'; // would start a fake A if read as a type
+    buf[ORDER_DELETE_LEN + 1] = 0;
+    buf[ORDER_DELETE_LEN + 2] = 1;
+    push_bytes_last_at(dut, buf, sizeof(buf), sizeof(buf) - 1);
+    check(drain_count(dut), 0, "the too-long D doesn't come out");
+    check(dut->msg_error_count, 1, "counted as a bad msg");
+
+    OrderExecuted exc;
+    exc.stock_locate = 1;
+    exc.tracking_num = 2;
+    exc.timestamp = 2000;
+    exc.order_ref_num = 701;
+    exc.shares = 50;
+    exc.match_num = 9;
+    uint8_t e[ORDER_EXECUTED_LEN];
+    build_order_executed(e, exc);
+    push_bytes_last_at(dut, e, ORDER_EXECUTED_LEN, ORDER_EXECUTED_LEN - 1);
+    if (wait_for_msg(dut) < 0){
+        std::printf("FAILED (no message emitted within timeout period)\n");
+        failures++;
+        return;
+    }
+    check(get_msg_type(dut), MSG_EXC, "the next E is clean");
+    check(get_order_ref(dut), 701, "E's ref");
+}
+
+// 1 byte per cycle across msg boundaries, while the book keeps up
+static void test_full_rate(Vitch_parser *dut){
+    std::printf("TESTING: 1 byte per cycle across msg boundaries\n");
+    reset(dut);
+
+    OrderDelete del;
+    del.stock_locate = 1;
+    del.tracking_num = 1;
+    del.timestamp = 1000;
+    uint8_t d[ORDER_DELETE_LEN];
+    int stalls = 0, out = 0;
+    for (int m = 0; m < 2; m++){
+        del.order_ref_num = 800 + m;
+        build_order_delete(d, del);
+        for (size_t i = 0; i < ORDER_DELETE_LEN; i++){
+            bool got = false;
+            stalls += push_byte(dut, d[i], &got);
+            out += got;
+        }
+    }
+    check(stalls, 0, "no stall between the 2 D's");
+    check(out + drain_count(dut), 2, "both out");
+}
+
 int main(int argc, char** argv){
     // (argument count (words typed), argument vector (words themselves))
     Verilated::commandArgs(argc, argv); // give args to the runtime
@@ -1515,6 +1698,10 @@ int main(int argc, char** argv){
     test_garbage_then_resync(dut);
     test_skip_body_all_type_codes(dut);
     test_reset_mid_message(dut);
+    test_unknown_type_to_tlast(dut);
+    test_tlast_early(dut);
+    test_tlast_late(dut);
+    test_full_rate(dut);
 
     test_random_stream(dut, 100000, 12345);
     test_random_stream(dut, 50000, 777, 20, 30, 5); // gappy input + short stalls like the book's normal 4-5 cycles per msg
