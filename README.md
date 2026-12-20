@@ -64,7 +64,7 @@ The trade signal only fires when everything says it's safe, and anything uncerta
 - A U never publishes the half-done book between its delete and its add.
 
 ## State machines
-Every arc is `condition / outputs` (`~` is not), and every arc only moves on a `tvalid & tready` handshake.
+Every arc is `condition / outputs` (`~` is not), and every arc only moves on a `tvalid & tready` handshake. Green is status (datapath to FSM: compares, flags, decoded types) and yellow is control (FSM to datapath: loads, increments, read enables, valids).
 
 ![moldudp_deframer FSM](docs/deframer_fsm.png)
 
