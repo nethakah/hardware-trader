@@ -51,7 +51,6 @@ Each arc is `condition /` with the outputs under it, in the RTL's own signal nam
 - ladder = bid_levels or ask_levels, by the order's side. match_found = the ref matched 1 of the bucket's 4 entries (all compared at once). write L3 + L2 = the bucket and the price level.
 - top_leaving = this E/D/X/U empties the top level and its side has more levels, so the new top isn't known yet (UPDATE doesn't publish, WALK finds it).
 - walk_done = walk_found | (walk_count == 1023 & !walk_crossed_dollar). (Named here for space, not an RTL signal.) A walk that never crossed $1 saw every slot once, so the best level it saw is the top.
-- The diamond is a choice point: WALK and RESCAN both end there, and it goes back to READ_BUCKET when a U's add half is still to do (rpl_pending).
 - A U runs twice: its delete half, then UPDATE turns curr_msg into the add half (new_order_ref_num, same side) and goes back to READ_BUCKET (through WALK first if the delete emptied the top). book_valid waits for the add half.
 - UPDATE also does overflow_count++ (no free slot for an add) or level_collision_count++ (the ladder slot holds another price). Either one drops book_ok and skips book_valid, unless it's a U's add half.
 - The dashed arc also zeroes the level counts, rpl_pending, trading_state and nasdaq_op_halted, so the new symbol waits for its own H.
