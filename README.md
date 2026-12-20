@@ -18,7 +18,7 @@ Green wires are status (an FSM branches on them), yellow are control (an FSM dri
 
 ## When it won't fire
 Anything uncertain counts as a no:
-- No H 'T' for the symbol yet, or it's halted (H, or Nasdaq's own h).
+- The symbol isn't confirmed trading: no Stock Trading Action (H) saying 'T' yet, or it's halted market-wide (H) or on Nasdaq itself (Operational Halt, h).
 - There was a sequence gap, or a packet or message whose framing broke (a truncated packet loses messages without showing a gap). Software has to look and re-arm.
 - The book lost an order (a miss, a full bucket or a ladder collision). Only a reset or a symbol switch fixes that, since both wipe the book.
 - It already fired. Every fire disarms until software re-arms, until there's a real risk gate.
