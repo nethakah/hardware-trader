@@ -12,6 +12,7 @@ module itch_parser
     input logic[7:0] s_axis_tdata, // 1 ITCH byte
     input logic       s_axis_tvalid, // upstream (MoldUDP64 deframer or tb): validate byte is real
     input logic       s_axis_tlast, // last byte of 1 msg, from MoldUDP's length field
+    input logic[63:0] s_axis_tuser, // {packet start cycle, byte arrival cycle}, from the deframer
     output logic      s_axis_tready, // us: always 1 for now (we can always accept 1 byte)
 
     // Master - parsed msg out
@@ -229,6 +230,8 @@ module itch_parser
                             if (fsm_tdata.msg_type != MSG_NONE) begin
                                 fsm_tvalid <= 1'b1;
                             end
+                            fsm_tdata.packet_cycle <= s_axis_tuser[63:32];
+                            fsm_tdata.ingress_cycle <= s_axis_tuser[31:0];
                             state <= READ_TYPE;
                         end
                         else if (byte_index == curr_len - 6'd1 || s_axis_tlast) begin

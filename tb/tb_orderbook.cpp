@@ -16,7 +16,7 @@ verilator --cc --exe --build -j 0  --assert +define+SIM --top-module order_book 
 
 static int failures = 0;
 static constexpr int RESET_CYCLES = 5;
-static constexpr int TDATA_WORDS = 15; // 480b = 32b * 15 words
+static constexpr int TDATA_WORDS = 17; // 544b = 32b * 17 words
 
 // match msg_pkg
 static constexpr uint8_t MSG_NONE = 0;
@@ -1230,6 +1230,53 @@ static void test_emptied_top_publishes_once(){
     delete dut;
 }
 
+// a reset has to empty the book, not just its counters: the memories keep whatever they had
+static void test_reset_clears_book(){
+    std::printf("TEST39: a reset empties the book's memories, not just its registers\n");
+    Vorder_book *dut = fresh_dut();
+
+    push_msg(dut, MSG_ADD, true, 1, 100, 500, 1230000);
+    check(dut->best_bid_price, 1230000, "bid in");
+    reset(dut);
+    check(dut->best_bid_price, BID_EMPTY, "top empty after reset");
+
+    // the order is gone: a delete for it is a miss, and a new order at that price starts its own level
+    push_msg(dut, MSG_DEL, false, 1, 100, 0, 0);
+    check(dut->miss_count, 1, "the old order isn't there anymore");
+    push_msg(dut, MSG_ADD, true, 1, 101, 200, 1230000);
+    check(dut->best_bid_shares, 200, "the level starts fresh (not 500 + 200)");
+
+    dut->final();
+    delete dut;
+}
+
+// switching symbols has to start from an empty book, or the old symbol's levels look like the new one's
+static void test_symbol_switch_clears_book(){
+    std::printf("TEST40: switching symbols empties the book\n");
+    Vorder_book *dut = fresh_dut();
+
+    push_msg(dut, MSG_ADD, true, 1, 100, 500, 1230000);
+    push_msg(dut, MSG_ADD, false, 1, 200, 300, 1231000);
+    push_msg(dut, MSG_ADD, true, 1, 999, 100, 1220000);
+    push_msg(dut, MSG_DEL, false, 1, 12345, 0, 0); // a miss, so symbol 1's book isn't ok
+    check(dut->book_ok, 0, "symbol 1's book is broken");
+    dut->cfg_stock_locate = 2;
+    tick(dut);
+    check(dut->best_bid_price, BID_EMPTY, "bid empty right after the switch");
+    check(dut->best_ask_price, ASK_EMPTY, "ask empty right after the switch");
+
+    push_msg(dut, MSG_ADD, true, 2, 300, 50, 1000000);
+    check(dut->best_bid_price, 1000000, "only symbol 2's bid");
+    check(dut->best_bid_shares, 50, "and its shares");
+    push_msg(dut, MSG_DEL, false, 2, 300, 0, 0);
+    check(dut->best_bid_price, BID_EMPTY, "symbol 1's bids don't come back when symbol 2's last bid goes");
+    check(dut->miss_count, 1, "no new misses");
+    check(dut->book_ok, 1, "symbol 2 starts with an ok book");
+
+    dut->final();
+    delete dut;
+}
+
 int main(int argc, char **argv){
     Verilated::commandArgs(argc, argv);
 
@@ -1273,6 +1320,8 @@ int main(int argc, char **argv){
     test_last_level_empties_side();
     test_book_ok_drops_on_lost_order();
     test_emptied_top_publishes_once();
+    test_reset_clears_book();
+    test_symbol_switch_clears_book();
 
     std::printf("\n%s (Failures: %d)\n",
                 failures ? "FAILED" : "PASSED", failures);

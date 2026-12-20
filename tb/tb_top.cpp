@@ -108,9 +108,13 @@ static void reset(Vtop *dut){
     ENSURES(dut->best_ask_price == ASK_EMPTY);
 }
 
+static void wait_book_ready(Vtop *dut);
+
 static Vtop *fresh_dut(){
     Vtop *dut = new Vtop;
+    sim_time = 0; // same clock phase every run, so 2 runs line up cycle for cycle
     reset(dut);
+    wait_book_ready(dut);
     return dut;
 }
 
@@ -213,6 +217,23 @@ static uint32_t axi_read(
     return sample;
 }
 
+// software has to wait out the book's clear after a reset or a symbol switch before data can get in
+static void wait_book_ready(Vtop *dut){
+    REQUIRES(dut != nullptr);
+    //
+
+    for (int i = 0; i < 100; i++){
+        if ((axi_read(dut, REG_SYMBOL_STATE) & (1u << 11)) == 0){
+            return;
+        }
+        for (int t = 0; t < CORE_PERIOD*50; t++){
+            tick(dut);
+        }
+    }
+    std::printf("FAILED: the book never finished clearing\n");
+    failures++;
+}
+
 static void preload(
     Vtop *dut,
     bool armed,
@@ -226,6 +247,7 @@ static void preload(
     //
 
     axi_write(dut, REG_STOCK_LOCATE, 1);
+    wait_book_ready(dut);
     axi_write(dut, REG_TRIGGER_PRICE, trigger_price);
     axi_write(dut, REG_ORDER_SHARES, order_shares);
     axi_write(dut, REG_SPREAD_MAX, spread_max);
@@ -353,6 +375,7 @@ static void test_end2end_book(){
     std::printf("TEST2: on raw packet input, order book state outputs accordingly\n");
     Vtop *dut = fresh_dut();
     axi_write(dut, REG_STOCK_LOCATE, 1);
+    wait_book_ready(dut);
 
     OrderAdd bid;
     bid.stock_locate  = 1;
@@ -468,6 +491,7 @@ static void test_gap_detection(){
     std::printf("TEST4: sequence gap detected from end to end of pipeline\n");
     Vtop *dut = fresh_dut();
     axi_write(dut, REG_STOCK_LOCATE, 1);
+    wait_book_ready(dut);
 
     OrderDelete del;
     del.stock_locate = 1;
@@ -566,6 +590,7 @@ static void test_real_mix_packet(){
     std::printf("TEST6: packets with a real-day mix of msg types end to end\n");
     Vtop *dut = fresh_dut();
     axi_write(dut, REG_STOCK_LOCATE, 1);
+    wait_book_ready(dut);
     srand(4242); // skip msg bodies are random; fixed seed so a failure reproduces
 
     OrderAdd bid;
@@ -1254,6 +1279,155 @@ static void test_truncated_packet_disarms(){
     delete dut;
 }
 
+// a packet with just an ask at our trigger (seq 2), optionally followed by more bytes in the same packet
+static size_t trigger_packet(uint8_t *packet, bool trailing_msg){
+    OrderAdd bid;
+    bid.stock_locate = 1;
+    bid.tracking_num = 1;
+    bid.timestamp = 1000;
+    bid.order_ref_num = 100;
+    bid.is_buy = true;
+    bid.shares = 500;
+    bid.stock = "AAPL";
+    bid.price = 1230000;
+    OrderAdd ask = bid;
+    ask.is_buy = false;
+    ask.order_ref_num = 200;
+    ask.shares = 300;
+    ask.price = 1230500;
+
+    uint8_t a_msg[ORDER_ADD_LEN];
+    size_t n = MOLD_HEADER_LEN;
+    build_order_add(a_msg, bid);
+    n += build_mold_msg(&packet[n], a_msg, ORDER_ADD_LEN);
+    build_order_add(a_msg, ask);
+    n += build_mold_msg(&packet[n], a_msg, ORDER_ADD_LEN);
+    if (trailing_msg){
+        n += add_skip_msg(&packet[n], 'I'); // a 50B NOII the book never sees, arriving while the fire is being decided
+    }
+    build_mold_header(&packet[0], 2, trailing_msg ? 3 : 2);
+    return n;
+}
+
+// fire latency is from the last byte of the msg that fired, so bytes arriving after it can't change it
+// packet latency is from the first byte of that msg's packet, so the next packet starting can't change it
+static void test_latency_from_the_msg_that_fired(){
+    std::printf("TEST14: latency is measured from the msg that fired, not whatever byte came in last\n");
+    uint8_t packet[256];
+
+    // baseline: the trigger packet alone
+    Vtop *dut = fresh_dut();
+    preload(dut, true, true, 1230500, 100, 1000, 50);
+    push_trading_state(dut, 1, 'T');
+    size_t n = trigger_packet(packet, false);
+    push_packet(dut, packet, n);
+    check(dut->fire_count, 1, "baseline fires");
+    uint32_t fire_base = axi_read(dut, REG_FIRE_LATENCY);
+    uint32_t pkt_base = axi_read(dut, REG_PACKET_LATENCY);
+    check(fire_base, 8, "8 cycles from the trigger msg's last byte to the fire (a change here is a latency change)");
+    // the packet's first byte came 95 bytes before the trigger's last one, and the DMA side moves 1 byte per its cycle at best
+    uint32_t min_spread = (uint32_t)((n - 1) * DMA_PERIOD / CORE_PERIOD);
+    check(pkt_base >= fire_base + min_spread, 1, "packet latency counts from the packet's first byte");
+    dut->final();
+    delete dut;
+
+    // same packet, plus a 50B msg after the trigger
+    dut = fresh_dut();
+    preload(dut, true, true, 1230500, 100, 1000, 50);
+    push_trading_state(dut, 1, 'T');
+    n = trigger_packet(packet, true);
+    push_packet(dut, packet, n);
+    check(dut->fire_count, 1, "fires");
+    check(axi_read(dut, REG_FIRE_LATENCY), fire_base, "bytes after the trigger msg don't change the fire latency");
+    dut->final();
+    delete dut;
+
+    // the trigger packet, with the next packet right behind it
+    dut = fresh_dut();
+    preload(dut, true, true, 1230500, 100, 1000, 50);
+    push_trading_state(dut, 1, 'T');
+    n = trigger_packet(packet, false);
+    push_packet(dut, packet, n, 0); // no drain, the next packet starts right away
+    uint8_t hb[MOLD_HEADER_LEN];
+    build_mold_header(&hb[0], 4, 0); // heartbeat
+    push_packet(dut, hb, MOLD_HEADER_LEN);
+    check(dut->fire_count, 1, "fires");
+    check(axi_read(dut, REG_FIRE_LATENCY), fire_base, "fire latency same as alone");
+    check(axi_read(dut, REG_PACKET_LATENCY), pkt_base, "the next packet starting doesn't change the packet latency");
+    dut->final();
+    delete dut;
+}
+
+// the trigger waits behind a long WALK (the top bid emptied, next bid 500 ticks down) while the parser fills up,
+// so the book takes the msg behind the trigger the same cycle it publishes the trigger's top
+static uint32_t fire_latency_behind_a_walk(bool queued_msg){
+    Vtop *dut = fresh_dut();
+    preload(dut, true, true, 1230500, 100, 100000, 50);
+    push_trading_state(dut, 1, 'T');
+
+    OrderAdd bid;
+    bid.stock_locate = 1;
+    bid.tracking_num = 1;
+    bid.timestamp = 1000;
+    bid.order_ref_num = 100;
+    bid.is_buy = true;
+    bid.shares = 500;
+    bid.stock = "AAPL";
+    bid.price = 1230000;
+    OrderAdd far_bid = bid;
+    far_bid.order_ref_num = 101;
+    far_bid.price = 1180000; // 500 ticks under
+    OrderAdd ask = bid;
+    ask.is_buy = false;
+    ask.order_ref_num = 200;
+    ask.shares = 300;
+    ask.price = 1230500;
+    OrderAdd behind = bid;
+    behind.order_ref_num = 300;
+    behind.price = 1179900;
+    OrderDelete del;
+    del.stock_locate = 1;
+    del.tracking_num = 1;
+    del.timestamp = 1100;
+    del.order_ref_num = 100;
+
+    uint8_t packet[256];
+    uint8_t msg[ORDER_ADD_LEN];
+    size_t n = MOLD_HEADER_LEN;
+    build_order_add(msg, bid);
+    n += build_mold_msg(&packet[n], msg, ORDER_ADD_LEN);
+    build_order_add(msg, far_bid);
+    n += build_mold_msg(&packet[n], msg, ORDER_ADD_LEN);
+    build_mold_header(&packet[0], 2, 2);
+    push_packet(dut, packet, n);
+
+    n = MOLD_HEADER_LEN;
+    build_order_delete(msg, del);
+    n += build_mold_msg(&packet[n], msg, ORDER_DELETE_LEN);
+    build_order_add(msg, ask);
+    n += build_mold_msg(&packet[n], msg, ORDER_ADD_LEN);
+    if (queued_msg){
+        build_order_add(msg, behind);
+        n += build_mold_msg(&packet[n], msg, ORDER_ADD_LEN);
+    }
+    build_mold_header(&packet[0], 4, queued_msg ? 3 : 2);
+    push_packet(dut, packet, n, CORE_PERIOD*1500);
+
+    check(dut->fire_count, 1, "fires after the walk");
+    uint32_t latency = axi_read(dut, REG_FIRE_LATENCY);
+    dut->final();
+    delete dut;
+    return latency;
+}
+
+static void test_latency_with_a_msg_queued_behind(){
+    std::printf("TEST15: a msg queued right behind the trigger doesn't change its latency\n");
+    uint32_t alone = fire_latency_behind_a_walk(false);
+    uint32_t queued = fire_latency_behind_a_walk(true);
+    check(queued, alone, "same latency with the next msg already waiting");
+    check(alone > 100, 1, "and it includes the time spent waiting on the walk");
+}
+
 int main(int argc, char **argv){
     Verilated::commandArgs(argc, argv);
 
@@ -1270,6 +1444,8 @@ int main(int argc, char **argv){
     test_no_fire_on_emptied_top();
     test_ab_duplicate_end2end();
     test_truncated_packet_disarms();
+    test_latency_from_the_msg_that_fired();
+    test_latency_with_a_msg_queued_behind();
 
     std::printf("\n%s (Failures: %d)\n",
                 failures ? "FAILED" : "PASSED", failures);

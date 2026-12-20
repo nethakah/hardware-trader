@@ -18,6 +18,10 @@ package msg_pkg;
     // declaration order is the bit order for ALL message types (wont match wire format from NASDAQ)
     // commented is wire format @byte location, actual parser handed down format is the order of the fields
         // newer fields go at the top on purpose so every older field keeps its bit position (tb word indices don't move)
+        // when the msg's bytes got to the core: for measuring latency from the msg that fired, not the newest byte
+        logic[31:0] packet_cycle; // core cycle the first byte of this msg's packet arrived
+        logic[31:0] ingress_cycle; // core cycle this msg's last byte arrived
+
         logic[7:0] rsvd3; // reserved for C++ padding
         logic[7:0] trading_state; // @19 'T' trading / 'H' halted / 'P' paused / 'Q' quotation only ('H')
         logic[7:0] market_code; // @19 'Q' Nasdaq / 'B' BX / 'X' PSX ('h')

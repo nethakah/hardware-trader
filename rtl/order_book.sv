@@ -21,6 +21,8 @@ module order_book
     output logic[31:0] best_ask_price,
     output logic[31:0] best_ask_shares,
     output logic book_valid,
+    output logic[31:0] msg_ingress_cycle, // stamps of the msg behind the current book_valid
+    output logic[31:0] msg_packet_cycle,
 
     // whether we're allowed to trade this symbol (from H/h, never from the book itself)
     // FAIL CLOSED: blocked out of reset until an H 'T' says it's trading (spec: a symbol missing from
@@ -29,9 +31,10 @@ module order_book
     output logic nasdaq_op_halted, // h with market code 'Q': Nasdaq itself halted the symbol (where our orders go)
     output logic symbol_trading, // OK to trade = H said 'T' and Nasdaq isn't operationally halted
 
-    // 0 once a miss, overflow or collision says the book is missing something, and only a reset brings it back
+    // 0 once a miss, overflow or collision says the book is missing something, and only a reset or a symbol switch (both clear the book) brings it back
     // (it can't heal itself: the lost order never comes back, so anything built on it stays wrong)
     output logic book_ok,
+    output logic book_clearing, // 1 while the book wipes itself after a reset or symbol switch: nothing gets in until it's done
 
     // status updates
     output logic[31:0] overflow_count, // no free slot in bucket to Add
@@ -55,7 +58,8 @@ module order_book
         READ_LEVEL = 3'd3, // for E/D - read the level after learning the price
         UPDATE = 3'd4, // modify both L3 and L2
         RESCAN = 3'd5, // for when top level fully empties
-        WALK = 3'd6 // top level emptied: check the next ticks out for the new top before falling back to RESCAN
+        WALK = 3'd6, // top level emptied: check the next ticks out for the new top before falling back to RESCAN
+        CLEAR = 3'd7 // after a reset or a symbol switch: zero every bucket and ladder slot, 1 address a cycle
     } book_state_enum;
     book_state_enum state;
     // ADD (4): IDLE -> READ_BUCKET -> FIND_ORDER -> UPDATE
@@ -69,6 +73,9 @@ module order_book
     logic[LEVEL_BITS-1:0] ask_levels[NUM_LEVELS]; // L2 asks
 
     msg_t curr_msg;
+    // curr_msg only changes on a handshake in IDLE, which can't be before the book_valid it published is seen
+    assign msg_ingress_cycle = curr_msg.ingress_cycle;
+    assign msg_packet_cycle = curr_msg.packet_cycle;
     logic[BOOK_ADDR_WIDTH-1:0] curr_bucket; // hashed bucket index
     bucket_t bucket_data; // bucket we read
 
@@ -194,7 +201,16 @@ module order_book
     end
 
     // accept msg when idle (processing spans 4-5 cycles)
-    assign s_axis_tready = (state == IDLE);
+    // nothing comes in the cycle software switches symbols either, since that cycle starts a CLEAR
+    assign s_axis_tready = (state == IDLE) && (cfg_stock_locate == prev_stock_locate);
+
+    // a reset only resets registers, the memories keep whatever they had, so CLEAR walks them to 0
+    // (1024 cycles, ~4.3 us at 240 MHz, with upstream held off the whole time so nothing gets lost)
+    logic[LEVEL_ADDR_WIDTH-1:0] clear_index;
+    assign book_clearing = (state == CLEAR) || (cfg_stock_locate != prev_stock_locate);
+    if (NUM_BUCKETS != NUM_LEVELS) begin : g_clear_needs_same_depth
+        $error("CLEAR walks the buckets and ladders with 1 index, so they need the same depth");
+    end
 
     // assemble next bucket bc flat mem takes whole-word writes only
     // start from what READ_BUCKET latched, apply change, and always_ff will do 1 assignment
@@ -247,7 +263,8 @@ module order_book
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
-            state <= IDLE;
+            state <= CLEAR;
+            clear_index <= '0;
             overflow_count <= '0;
             miss_count <= '0;
             level_collision_count <= '0;
@@ -270,7 +287,7 @@ module order_book
             book_valid <= '0; // 1cycle pulse
 
             // software switched symbols, so block again until the new symbol's H
-            // (an H for the new symbol in this same cycle still counts)
+            // (the switch cycle takes no msg, so the new symbol's H lands after the CLEAR)
             prev_stock_locate <= cfg_stock_locate;
             if (cfg_stock_locate != prev_stock_locate) begin
                 trading_state <= '0;
@@ -603,10 +620,38 @@ module order_book
                     end
                 end
 
+                CLEAR: begin
+                    book_mem[clear_index] <= '0;
+                    bid_levels[clear_index] <= '0;
+                    ask_levels[clear_index] <= '0;
+                    if (clear_index == LEVEL_ADDR_WIDTH'(NUM_LEVELS-1)) begin
+                        state <= IDLE;
+                    end
+                    else begin
+                        clear_index <= clear_index + 1'b1;
+                    end
+                end
+
                 default: begin
                     state <= IDLE;
                 end
             endcase
+
+            // a new symbol starts from an empty book (the old symbol's orders and levels would look like its own)
+            // after the case, so it wins over whatever this cycle's state was doing (a half-done msg for the old symbol is dropped)
+            if (cfg_stock_locate != prev_stock_locate) begin
+                state <= CLEAR;
+                clear_index <= '0;
+                rpl_pending <= '0;
+                book_valid <= '0;
+                book_ok <= 1'b1;
+                bid_level_count <= '0;
+                ask_level_count <= '0;
+                top_bid_price <= '0;
+                top_bid_shares <= '0;
+                top_ask_price <= 32'hFFFFFFFF;
+                top_ask_shares <= '0;
+            end
         end
     end
 
@@ -626,11 +671,11 @@ module order_book
         // mid-U the top can move with no pulse yet (it gets published when the add half lands)
         assert property(
             @(posedge clk) disable iff (!rst_n)
-            !$stable(best_ask_price) |-> (book_valid || rpl_pending)
+            !$stable(best_ask_price) |-> (book_valid || rpl_pending || state == CLEAR)
         ) else $error("ask changed w/o book update");
         assert property(
             @(posedge clk) disable iff (!rst_n)
-            !$stable(best_bid_price) |-> (book_valid || rpl_pending)
+            !$stable(best_bid_price) |-> (book_valid || rpl_pending || state == CLEAR)
         ) else $error("bid changed w/o book update");
         assert property(
             @(posedge clk) disable iff (!rst_n)
@@ -655,8 +700,8 @@ module order_book
         ) else $error("miss_count decremented somehow");
         assert property(
             @(posedge clk) disable iff (!rst_n)
-            !book_ok |=> !book_ok
-        ) else $error("book_ok came back without a reset");
+            (!book_ok && cfg_stock_locate == prev_stock_locate) |=> !book_ok
+        ) else $error("book_ok came back without a reset or symbol switch");
         assert property(
             @(posedge clk) disable iff (!rst_n)
             (bid_level_count != '0 || top_bid_price == '0) && (ask_level_count != '0 || top_ask_price == 32'hFFFFFFFF)
@@ -676,6 +721,22 @@ module order_book
             (book_valid && book_ok && top_ask_price != 32'hFFFFFFFF) |->
                 (sva_ask_top_level.valid && sva_ask_top_level.price == top_ask_price && sva_ask_top_level.total_shares == top_ask_shares)
         ) else $error("published a top ask that L2 doesn't have");
+        // CLEAR always finishes with an empty book and only ever goes back to IDLE
+        assert property(
+            @(posedge clk) disable iff (!rst_n)
+            ($past(state) == CLEAR && state != CLEAR) |-> (state == IDLE && bid_level_count == '0 && ask_level_count == '0
+                && top_bid_price == '0 && top_ask_price == 32'hFFFFFFFF && book_ok)
+        ) else $error("CLEAR didn't leave an empty book");
+        assert property(
+            @(posedge clk) disable iff (!rst_n)
+            book_clearing |-> !s_axis_tready
+        ) else $error("took a msg while clearing");
+        // and it only leaves after the last address
+        assert property(
+            @(posedge clk) disable iff (!rst_n)
+            ($past(state) == CLEAR && state != CLEAR && $past(cfg_stock_locate) == $past(prev_stock_locate))
+                |-> $past(clear_index) == LEVEL_ADDR_WIDTH'(NUM_LEVELS-1)
+        ) else $error("CLEAR left before wiping every address");
     `endif
 
 endmodule

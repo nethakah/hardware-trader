@@ -328,6 +328,10 @@ static void test_status_read(){
     dut->eval();
     check(axi_read(dut, REG_SYMBOL_STATE), (1 << 10) | (1 << 9) | 'T', "book ok in [10]");
 
+    dut->book_clearing = 1;
+    dut->eval();
+    check(axi_read(dut, REG_SYMBOL_STATE), (1 << 11) | (1 << 10) | (1 << 9) | 'T', "book clearing in [11]");
+
     //
     dut->final();
     delete dut;

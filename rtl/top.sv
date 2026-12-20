@@ -91,6 +91,9 @@ module top
     logic[7:0] deframer_tdata;
     logic deframer_tvalid;
     logic deframer_tlast;
+    logic[63:0] deframer_tuser;
+    logic[31:0] msg_ingress_cycle;
+    logic[31:0] msg_packet_cycle;
     logic deframer_frame_error;
     logic[31:0] dup_count;
     logic parser_msg_error;
@@ -111,48 +114,35 @@ module top
     logic[7:0] trading_state;
     logic nasdaq_op_halted;
     logic book_ok;
+    logic book_clearing;
 
     // latency measurement/tracker via timestamps since software cant time ns events
     logic[31:0] cycle_count; // 1 tick per core_clk
-    logic[31:0] ingress_cycle; // cycle_count value when final byte arrived
-    logic[31:0] fire_latency_cycles; // cycles from final ingress byte to the most recent fire
+    logic[31:0] order_ingress_cycle; // cycle_count when the last byte of the msg that fired arrived
+    logic[31:0] order_packet_cycle; // cycle_count when the first byte of that msg's packet arrived
+    logic[31:0] fire_latency_cycles; // cycles from the last byte of the msg that fired to the fire
     logic[31:0] fire_latency_min;
     logic[31:0] fire_latency_max;
-    logic[31:0] packet_begins_cycle; // cycle_count value at first byte of the packet
-    logic packet_moving; // stays high from first byte until tlast
     logic[31:0] packet_latency_cycles; // first byte of the packet reaching core domain to fire
                                        // NOT pipeline depth, moreso dominated by how long bytes take to arrive
                                        // in TB this reflects DMA:core clock ratio; in hardware this reflects PS AXI-HP clock.
 
     logic[31:0] curr_latency;
-    assign curr_latency = cycle_count - ingress_cycle;
+    assign curr_latency = cycle_count - order_ingress_cycle;
 
     always_ff @(posedge core_clk) begin
         if (!core_rst_n) begin
             cycle_count <= '0;
-            ingress_cycle <= '0;
             fire_latency_cycles <= '0;
             fire_latency_min <= 32'hFFFFFFFF;
             fire_latency_max <= '0;
-            packet_begins_cycle <= '0;
-            packet_moving <= '0;
             packet_latency_cycles <= '0;
         end
         else begin
             cycle_count <= cycle_count + 32'd1;
-            if (deframer_in_tvalid && deframer_in_tready) begin
-                ingress_cycle <= cycle_count;
-                if (!packet_moving) begin
-                    packet_moving <= 1'b1;
-                    packet_begins_cycle <= cycle_count;
-                end
-                if (deframer_in_tlast) begin
-                    packet_moving <= '0;
-                end
-            end
             if (order_fire) begin
                 fire_latency_cycles <= curr_latency;
-                packet_latency_cycles <= cycle_count - packet_begins_cycle;
+                packet_latency_cycles <= cycle_count - order_packet_cycle;
                 if (curr_latency > fire_latency_max) begin
                     fire_latency_max <= curr_latency;
                 end
@@ -221,6 +211,7 @@ module top
         .nasdaq_op_halted(nasdaq_op_halted),
         .symbol_trading(symbol_trading),
         .book_ok(book_ok),
+        .book_clearing(book_clearing),
         .gap_detected(gap_detected),
         .frame_error(deframer_frame_error || parser_msg_error),
         .dup_count(dup_count),
@@ -274,6 +265,7 @@ module top
         .s_axis_tdata(deframer_in_tdata),
         .s_axis_tvalid(deframer_in_tvalid),
         .s_axis_tlast(deframer_in_tlast),
+        .s_axis_tuser(cycle_count), // each byte is stamped with the cycle it arrived
         // out (backpressure to FIFO adapter)
         .s_axis_tready(deframer_in_tready),
 
@@ -281,6 +273,7 @@ module top
         .m_axis_tdata(deframer_tdata),
         .m_axis_tvalid(deframer_tvalid),
         .m_axis_tlast(deframer_tlast),
+        .m_axis_tuser(deframer_tuser),
         // in (backpressure from parser)
         .m_axis_tready(deframer_tready),
 
@@ -305,6 +298,7 @@ module top
         .s_axis_tdata(deframer_tdata),
         .s_axis_tvalid(deframer_tvalid),
         .s_axis_tlast(deframer_tlast),
+        .s_axis_tuser(deframer_tuser),
         // out (backpressure to deframer)
         .s_axis_tready(deframer_tready),
 
@@ -338,12 +332,15 @@ module top
         .best_bid_shares(book_bid_shares),
         .best_ask_shares(book_ask_shares),
         .book_valid(book_valid),
+        .msg_ingress_cycle(msg_ingress_cycle),
+        .msg_packet_cycle(msg_packet_cycle),
 
         // out (whether the symbol can be traded, from H/h)
         .trading_state(trading_state),
         .nasdaq_op_halted(nasdaq_op_halted),
         .symbol_trading(symbol_trading),
         .book_ok(book_ok),
+        .book_clearing(book_clearing),
 
         // out (status/checks signals)
         .overflow_count(overflow_count),
@@ -370,6 +367,8 @@ module top
         .best_bid_shares(book_bid_shares),
         .best_ask_shares(book_ask_shares),
         .book_valid(book_valid),
+        .msg_ingress_cycle(msg_ingress_cycle),
+        .msg_packet_cycle(msg_packet_cycle),
         .symbol_trading(symbol_trading),
         .book_ok(book_ok),
 
@@ -386,6 +385,8 @@ module top
         .order_side(order_side),
         .order_price(order_price),
         .order_shares(order_shares),
+        .order_ingress_cycle(order_ingress_cycle),
+        .order_packet_cycle(order_packet_cycle),
 
         // out (status signals)
         .spread(spread),
@@ -407,6 +408,12 @@ module top
             @(posedge core_clk) disable iff (!core_rst_n)
             order_fire |-> !sva_fired_since_arm
         ) else $error("fired twice on 1 arm");
+        // the msg that fired started its packet before it ended, and both were in the past
+        // (written as distances back from now, so it still holds when cycle_count wraps every ~18 s)
+        assert property(
+            @(posedge core_clk) disable iff (!core_rst_n)
+            order_fire |-> ((cycle_count - order_ingress_cycle) <= (cycle_count - order_packet_cycle))
+        ) else $error("fired msg's packet started after the msg ended");
         // the FIFO adapter only reads what's there
         assert property(
             @(posedge core_clk) disable iff (!core_rst_n)

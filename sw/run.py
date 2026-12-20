@@ -29,7 +29,7 @@ REG_FIRE_LATENCY = 0x4C
 REG_LATENCY_MIN = 0x50
 REG_LATENCY_MAX = 0x54
 REG_INGEST_LATENCY = 0x58
-REG_SYMBOL_STATE = 0x5C # [7:0] last H state, [8] Nasdaq op halt, [9] allowed to trade
+REG_SYMBOL_STATE = 0x5C # [7:0] last H state, [8] Nasdaq op halt, [9] allowed to trade, [10] book ok, [11] book clearing
 REG_DUP_COUNT = 0x60 # packets dropped as repeats
 REG_MSG_ERROR_COUNT = 0x64 # msgs dropped because their type or length didn't match
 
@@ -40,6 +40,9 @@ dma = ol.axi_dma
 
 # cfg so we dont fire on stale params
 csr.write(REG_STOCK_LOCATE, 1)
+# a new symbol wipes the book first (1024 cycles), nothing gets in until it's done
+while (csr.read(REG_SYMBOL_STATE) >> 11) & 1:
+    pass
 csr.write(REG_TRIGGER_PRICE, 1230500)
 csr.write(REG_ORDER_SHARES, 500)
 csr.write(REG_SPREAD_MAX, 1000)
@@ -117,7 +120,7 @@ print(f'level_collision = {csr.read(REG_LEVEL_COLLISION)}')
 state = csr.read(REG_SYMBOL_STATE)
 h_state = chr(state & 0xFF) if (state & 0xFF) != 0 else 'none yet'
 print(f'trading_state = {h_state}; nasdaq_op_halt = {(state >> 8) & 1}; allowed_to_trade = {(state >> 9) & 1}')
-# [10] drops on the first miss / overflow / collision and stays down until a reset
+# [10] drops on the first miss / overflow / collision and stays down until a reset or a symbol switch
 print(f'book_ok = {(state >> 10) & 1}')
 
 # hardware timestamps measured in fabric and given over axi-lite

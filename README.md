@@ -20,7 +20,7 @@ Green wires are status (an FSM branches on them), yellow are control (an FSM dri
 Anything uncertain counts as a no:
 - No H 'T' for the symbol yet, or it's halted (H, or Nasdaq's own h).
 - There was a sequence gap, or a packet or message whose framing broke (a truncated packet loses messages without showing a gap). Software has to look and re-arm.
-- The book lost an order (a miss, a full bucket or a ladder collision). Only a reset fixes that.
+- The book lost an order (a miss, a full bucket or a ladder collision). Only a reset or a symbol switch fixes that, since both wipe the book.
 - It already fired. Every fire disarms until software re-arms, until there's a real risk gate.
 
 ## State machines
@@ -52,13 +52,15 @@ Each arc is condition / outputs, and only moves on a tvalid & tready handshake.
 - [x] Replay a real Nasdaq day through the RTL in Verilator
 - [x] Multi-symbol sizing on a real day (symbols x levels x spare slots vs on-chip memory and DRAM traffic)
 - [x] Deframer and parser hardening (drop old or duplicate packets, full rate, resync on every msg boundary)
+- [x] Latency measured from the message that fired, and the book wipes itself on reset or a symbol switch
 - [ ] Formal proofs of the SVAs (SymbiYosys or JasperGold)
 - [ ] L3 into URAM and a bigger ladder (a real day peaks at 37,068 orders and 4,227 levels a side in one symbol)
 - [ ] Multi-symbol: the busiest 100 symbols, top 25 levels each on chip, the rest in DRAM
 - [ ] ASIC flow with Genus/Innovus to find PPA in SRAM instead of LUTRAM
 - [ ] Scatter-gather DMA for a real throughput number
-- [ ] Ethernet front end, so it's wire-to-trade
-- [ ] Order entry (OUCH over TCP) with a risk gate
+- [ ] Order entry: OUCH encoder and order tracker, behind a risk gate
+- [ ] Network block design: 10G Ethernet in (UDP market data) and out (OUCH over TCP), same core as the DMA replay rig
+- [ ] Exchange simulator on a PC (tcpreplay for the ITCH day, an OUCH matching engine for acks and fills) so the whole loop runs over a real cable
 
 ## Running it
 Needs Verilator 5 and Vivado 2024.1. Every testbench has its build command at the top, e.g. end to end:

@@ -13,6 +13,8 @@ module trade_signal
     input logic[31:0] best_ask_price,
     input logic[31:0] best_ask_shares,
     input logic book_valid, // pulse
+    input logic[31:0] msg_ingress_cycle, // stamps of the msg behind book_valid
+    input logic[31:0] msg_packet_cycle,
     input logic symbol_trading, // from H/h: 0 = halted, paused, or no H seen yet (never fire)
     input logic book_ok, // from the book: 0 = it lost an order somewhere, so its top can't be trusted (never fire)
 
@@ -29,6 +31,8 @@ module trade_signal
     output logic order_side,
     output logic[31:0] order_price,
     output logic[31:0] order_shares,
+    output logic[31:0] order_ingress_cycle, // stamps of the msg that fired, for the latency timers
+    output logic[31:0] order_packet_cycle,
 
     // status (readable over axi4-lite for software)
     output logic[31:0] spread,
@@ -108,6 +112,8 @@ always_ff @(posedge clk) begin
         order_side <= '0;
         order_fire <= '0;
         fire_count <= '0;
+        order_ingress_cycle <= '0;
+        order_packet_cycle <= '0;
     end
     else begin
         order_fire <= '0; // pulse
@@ -120,6 +126,8 @@ always_ff @(posedge clk) begin
             // if market is better, we dont change the order - we still use our limit price because we are willing to pay up to it
             order_price <= cfg_trigger_price;
             order_shares <= cfg_order_shares;
+            order_ingress_cycle <= msg_ingress_cycle;
+            order_packet_cycle <= msg_packet_cycle;
             fire_count <= fire_count + 32'd1;
         end
     end

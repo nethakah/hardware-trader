@@ -11,12 +11,14 @@ module moldudp_deframer
     input logic[7:0] s_axis_tdata, // raw packet bytes
     input logic s_axis_tvalid,
     input logic s_axis_tlast, // final byte of 1 UDP packet
+    input logic[31:0] s_axis_tuser, // core cycle this byte arrived
     output logic s_axis_tready,
 
     // axi4-stream master
     output logic[7:0] m_axis_tdata, // bare ITCH bytes to send to parser
     output logic m_axis_tvalid,
     output logic m_axis_tlast, // last byte of 1 ITCH msg (or of a msg a short packet cut off)
+    output logic[63:0] m_axis_tuser, // {cycle this byte's packet started, cycle this byte arrived}
     input logic m_axis_tready,
 
     // status
@@ -62,6 +64,8 @@ module moldudp_deframer
     assign packet_end = sequence_num + (header_only ? 64'd0 : {48'd0, count_now});
     assign behind = !first_packet && (sequence_num < expected_sequence);
 
+    logic[31:0] packet_start_cycle;
+
     // full msg length on the length field's last byte
     logic[15:0] len_now;
     assign len_now = {curr_msg_len[7:0], s_axis_tdata};
@@ -96,6 +100,9 @@ module moldudp_deframer
                 case (state)
                     // header field 1: session 10 bytes
                     READ_SESSION: begin
+                        if (byte_count == 4'd0) begin
+                            packet_start_cycle <= s_axis_tuser;
+                        end
                         if (s_axis_tlast) begin
                             // a packet can't end inside its header: drop it, the next byte starts a new one
                             packet_error <= 1'b1;
@@ -240,6 +247,7 @@ module moldudp_deframer
                     PASS_DATA: begin
                         if (skip_msgs == 16'd0) begin
                             m_axis_tdata <= s_axis_tdata;
+                            m_axis_tuser <= {packet_start_cycle, s_axis_tuser};
                             m_axis_tvalid <= 1'b1;
                             // a packet cut off mid msg still ends the msg, so the parser drops it instead of reading on
                             m_axis_tlast <= (curr_msg_len == 16'd1) || s_axis_tlast;

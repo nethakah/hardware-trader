@@ -64,6 +64,7 @@ module top_csr #(
     input logic nasdaq_op_halted,
     input logic symbol_trading,
     input logic book_ok,
+    input logic book_clearing,
     input logic gap_detected, // 1 cycle pulse from the deframer, trips the kill switch
     input logic frame_error, // 1 cycle pulse from the deframer or parser, trips the kill switch
     input logic[31:0] dup_count,
@@ -306,7 +307,7 @@ module top_csr #(
                         s_axi_rdata <= msg_error_count;
                     end
                     REG_SYMBOL_STATE: begin
-                        s_axi_rdata <= {21'd0, book_ok, symbol_trading, nasdaq_op_halted, trading_state};
+                        s_axi_rdata <= {20'd0, book_clearing, book_ok, symbol_trading, nasdaq_op_halted, trading_state};
                     end
                     default: begin
                         s_axi_rdata <= '0;

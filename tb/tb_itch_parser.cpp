@@ -13,7 +13,7 @@ verilator --cc --exe --build -j 0  --assert +define+SIM --top-module itch_parser
 #include "itch_messages.hpp"
 
 static constexpr int RESET_CYCLES = 5; // constexpr is C++ for eval this at compile time, not run time
-static constexpr int TDATA_WORDS = 15; // 480b = 15 words * 32 bits
+static constexpr int TDATA_WORDS = 17; // 544b = 17 words * 32 bits
 
 static int failures = 0;
 
