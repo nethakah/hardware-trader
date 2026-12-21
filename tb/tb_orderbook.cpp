@@ -27,6 +27,7 @@ static constexpr uint8_t MSG_CXL = 4;
 static constexpr uint8_t MSG_RPL = 5;
 static constexpr uint8_t MSG_ACT = 6;
 static constexpr uint8_t MSG_OPH = 7;
+static constexpr uint8_t MSG_SYS = 8;
 
 static constexpr uint32_t ASK_EMPTY = 0xFFFFFFFF;
 static constexpr uint32_t BID_EMPTY = 0;
@@ -81,9 +82,13 @@ static void check(uint64_t actual, uint64_t expected, const char *name){
     }
 }
 
+static int push_system_event(Vorder_book *dut, char event);
+
+// a book that's been there since the open, like a normal day
 static Vorder_book *fresh_dut(){
     Vorder_book *dut = new Vorder_book;
     reset(dut);
+    push_system_event(dut, 'S');
 
     ENSURES(dut != nullptr);
     return dut;
@@ -226,6 +231,14 @@ static int push_op_halt(Vorder_book *dut, uint16_t stock_locate, char market_cod
     return send_and_wait(dut, 0, 2000);
 }
 
+// S: the event code is byte 11, which is the top byte of the order ref field (locate is always 0)
+static int push_system_event(Vorder_book *dut, char event){
+    REQUIRES(dut != nullptr);
+    //
+
+    setup_msg(dut, MSG_SYS, false, 0, (uint64_t)(uint8_t)event << 56, 0, 0);
+    return send_and_wait(dut, 0, 2000);
+}
 
 /* 
 actual tests:
@@ -1151,7 +1164,7 @@ static void test_book_ok_drops_on_lost_order(){
     std::printf("TEST37: a miss, overflow or level collision drops book_ok, and only a reset brings it back\n");
     Vorder_book *dut = fresh_dut();
 
-    check(dut->book_ok, 1, "ok out of reset");
+    check(dut->book_ok, 1, "ok to start");
     push_msg(dut, MSG_ADD, true, 1, 100, 500, 1230000);
     push_msg(dut, MSG_EXC, false, 1, 100, 200, 0);
     push_msg(dut, MSG_CXL, false, 1, 100, 100, 0);
@@ -1167,7 +1180,8 @@ static void test_book_ok_drops_on_lost_order(){
     push_msg(dut, MSG_DEL, false, 1, 101, 0, 0);
     check(dut->book_ok, 0, "normal msgs after don't bring it back");
     reset(dut);
-    check(dut->book_ok, 1, "a reset does");
+    push_system_event(dut, 'S');
+    check(dut->book_ok, 1, "a reset does (and then the open)");
     dut->final();
     delete dut;
 
@@ -1259,6 +1273,8 @@ static void test_symbol_switch_clears_book(){
     push_msg(dut, MSG_ADD, true, 1, 999, 100, 1220000);
     push_msg(dut, MSG_DEL, false, 1, 12345, 0, 0); // a miss, so symbol 1's book isn't ok
     check(dut->book_ok, 0, "symbol 1's book is broken");
+    // the last msg leaves the book pointing at bucket 999 and some high slot, but ref 100 sits in bucket 100
+    push_msg(dut, MSG_CXL, false, 1, 999, 1, 0);
     dut->cfg_stock_locate = 2;
     tick(dut);
     check(dut->best_bid_price, BID_EMPTY, "bid empty right after the switch");
@@ -1270,7 +1286,63 @@ static void test_symbol_switch_clears_book(){
     push_msg(dut, MSG_DEL, false, 2, 300, 0, 0);
     check(dut->best_bid_price, BID_EMPTY, "symbol 1's bids don't come back when symbol 2's last bid goes");
     check(dut->miss_count, 1, "no new misses");
-    check(dut->book_ok, 1, "symbol 2 starts with an ok book");
+    push_system_event(dut, 'S');
+    check(dut->book_ok, 1, "symbol 1's lost order doesn't count against symbol 2");
+    push_msg(dut, MSG_DEL, false, 2, 100, 0, 0);
+    check(dut->miss_count, 2, "ref 100 is gone from its bucket");
+    push_msg(dut, MSG_ADD, true, 2, 301, 70, 1230000);
+    check(dut->best_bid_shares, 70, "123.00 starts fresh (not on top of symbol 1's 500)");
+
+    dut->final();
+    delete dut;
+}
+
+// a book that starts (or switches symbols) after the day's orders began is missing every order from before that
+// on 12/30/2019 33 H 'T's came mid-day (halts lifting), so waiting for an H 'T' isn't enough to stop it from trading
+static void test_book_needs_the_open(){
+    std::printf("TEST41: the book is only ok once it's seen the day's opening S 'S' since it was last empty\n");
+    Vorder_book *dut = new Vorder_book;
+    reset(dut);
+
+    push_trading_action(dut, 1, 'T');
+    push_msg(dut, MSG_ADD, true, 1, 100, 500, 1230000);
+    check(dut->symbol_trading, 1, "trading");
+    check(dut->book_ok, 0, "but the book started mid-day, so it's missing orders");
+    push_system_event(dut, 'O');
+    push_system_event(dut, 'Q');
+    check(dut->book_ok, 0, "only 'S' comes before the 1st order ('O' is too early, 'Q' is 9:30)");
+
+    reset(dut);
+    push_system_event(dut, 'S');
+    push_trading_action(dut, 1, 'T');
+    push_msg(dut, MSG_ADD, true, 1, 100, 500, 1230000);
+    check(dut->book_ok, 1, "ok when it's been there since the open");
+    check(dut->best_bid_price, 1230000, "S didn't touch the book");
+
+    dut->cfg_stock_locate = 2;
+    tick(dut);
+    push_trading_action(dut, 2, 'T');
+    push_msg(dut, MSG_ADD, true, 2, 300, 50, 1000000);
+    check(dut->book_ok, 0, "switched mid-day: symbol 2's earlier orders are missing");
+
+    dut->final();
+    delete dut;
+}
+
+// WALK steps a penny at a time from $1 up, so a level between 2 pennies would get skipped and the wrong top published
+// (none in the 2019 data, but the SEC's half-penny tick starts Nov 2027)
+static void test_off_tick_price_drops_book_ok(){
+    std::printf("TEST42: a price from $1 up that isn't a whole penny drops book_ok\n");
+    Vorder_book *dut = fresh_dut();
+
+    push_msg(dut, MSG_ADD, true, 1, 100, 500, 1230000);
+    push_msg(dut, MSG_ADD, true, 1, 101, 100, 1229900);
+    push_msg(dut, MSG_ADD, true, 1, 102, 200, 9999); // sub-penny is normal under $1
+    check(dut->book_ok, 1, "whole pennies, and sub-penny under $1");
+    push_msg(dut, MSG_ADD, true, 1, 103, 300, 1229950); // $122.995
+    check(dut->book_ok, 0, "the ladder can't hold a half penny");
+    push_msg(dut, MSG_DEL, false, 1, 100, 0, 0);
+    check(dut->book_ok, 0, "so the 122.99 top (really 122.995) can't trade");
 
     dut->final();
     delete dut;
@@ -1321,6 +1393,8 @@ int main(int argc, char **argv){
     test_emptied_top_publishes_once();
     test_reset_clears_book();
     test_symbol_switch_clears_book();
+    test_book_needs_the_open();
+    test_off_tick_price_drops_book_ok();
 
     std::printf("\n%s (Failures: %d)\n",
                 failures ? "FAILED" : "PASSED", failures);

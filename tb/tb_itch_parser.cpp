@@ -314,6 +314,7 @@ static constexpr uint8_t MSG_CXL  = 4;
 static constexpr uint8_t MSG_RPL  = 5;
 static constexpr uint8_t MSG_ACT  = 6;
 static constexpr uint8_t MSG_OPH  = 7;
+static constexpr uint8_t MSG_SYS = 8;
 
 static void check(uint64_t actual, uint64_t expected, const char* name){
     REQUIRES(name != nullptr);
@@ -604,6 +605,30 @@ static void test_trading_action(Vitch_parser *dut){
     check(get_trading_state(dut), 'H', "trading_state @19");
 }
 
+static void test_system_event(Vitch_parser *dut){
+    REQUIRES(dut != nullptr);
+    //
+
+    std::printf("TESTING: System Event (S)\n");
+    reset(dut);
+
+    uint8_t msg[SYSTEM_EVENT_LEN];
+    build_system_event(msg, 'S', 7000);
+    send_msg(dut, msg, SYSTEM_EVENT_LEN);
+
+    int waited = wait_for_msg(dut);
+    if (waited < 0){
+        std::printf("FAILED (no message emitted within timeout period)");
+        failures++;
+        return;
+    }
+
+    check(get_msg_type(dut), MSG_SYS, "msg_type");
+    check(get_locate(dut), 0, "stock_locate");
+    check(get_timestamp(dut), 7000, "timestamp");
+    check(get_order_ref(dut) >> 56, 'S', "event @11 (top byte of the ref field)");
+}
+
 static void test_operational_halt(Vitch_parser *dut){
     REQUIRES(dut != nullptr);
     //
@@ -669,7 +694,7 @@ static void test_skip_non_book(Vitch_parser *dut){
     del.timestamp = 3000;
     del.order_ref_num = 200;
 
-    // all 14 skip types, with the A after the 5th, the E after the 10th, the D at the very end
+    // all 13 skip types, with the A after the 5th, the E after the 10th, the D at the very end
     uint8_t stream[NUM_SKIP_TYPES * ITCH_MAX_MSG_LEN + ORDER_ADD_LEN + ORDER_EXECUTED_LEN + ORDER_DELETE_LEN];
     size_t n = 0;
     for (size_t i = 0; i < NUM_SKIP_TYPES; i++){
@@ -1690,6 +1715,7 @@ int main(int argc, char** argv){
     test_order_replace(dut);
     test_trading_action(dut);
     test_operational_halt(dut);
+    test_system_event(dut);
     test_skip_non_book(dut);
     test_back2back(dut);
     test_backpressure(dut);

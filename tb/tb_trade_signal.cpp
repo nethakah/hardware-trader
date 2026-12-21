@@ -357,6 +357,29 @@ static void test_no_back_to_back_fire(){
     delete dut;
 }
 
+// the bid can't be at or above the ask in a real book, so if it is, the book is wrong somewhere
+static void test_crossed_book_never_fires(){
+    std::printf("TEST14: a crossed or locked book never fires, even with no spread limit\n");
+    Vtrade_signal *dut = fresh_dut();
+
+    preload(dut, true, true, 1230500, 100, 0xFFFFFFFF, 50); // spread limit off
+    dut->best_bid_price = 1230600;
+    dut->best_ask_price = 1230500;
+    dut->best_bid_shares = 5000;
+    dut->best_ask_shares = 500;
+    for (int locked = 0; locked < 2; locked++){
+        if (locked) dut->best_bid_price = 1230500;
+        dut->book_valid = 1;
+        tick(dut);
+        check(dut->order_fire, 0, locked ? "locked" : "crossed");
+        dut->book_valid = 0;
+        tick(dut);
+    }
+
+    dut->final();
+    delete dut;
+}
+
 int main(int argc, char **argv){
     Verilated::commandArgs(argc, argv);
 
@@ -373,6 +396,7 @@ int main(int argc, char **argv){
     test_halt_blocks_fire();
     test_book_not_ok_blocks_fire();
     test_no_back_to_back_fire();
+    test_crossed_book_never_fires();
 
     std::printf("\n%s (Failures: %d)\n",
                 failures ? "FAILED" : "PASSED", failures);

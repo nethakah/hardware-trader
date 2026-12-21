@@ -142,3 +142,24 @@ Linting: `verilator --lint-only -Wall --top-module modulename rtl/msg_pkg.sv rtl
 - Symptom: none on the board (run.py reloads the bitstream every run), found in the review. A reset only resets registers: the buckets and both ladders kept every old order and level, while the level counts and the top went back to empty. A delete for an old order then found it (the old RTL tripped the level count SVA, it went below 0), and a new order at an old price got added on top of the old level's shares. A symbol switch was worse: the new symbol's book started with the old symbol's orders in it.
 - Fix: a CLEAR state that writes 0 to every bucket and ladder slot, 1 address a cycle (1024 cycles, ~4.3 us at 240 MHz). It runs out of reset and on every `cfg_stock_locate` change, with tready low the whole time so nothing upstream gets lost. A switch also resets the counts, the top and `book_ok` (a new symbol's book hasn't lost anything). Software waits for bit 11 of SYMBOL_STATE (book clearing) to drop before sending data.
 - New tests failed on the old RTL first: after a reset, a delete for an old order is a miss and a new order at its price starts a fresh level; after a switch to symbol 2 the top is only symbol 2's, and deleting symbol 2's only bid doesn't bring symbol 1's back.
+
+### bug-25: A book that started mid-day could trade
+- Symptom: none in the tests, found going back over everything. After a symbol switch or a late start, the book has none of the orders from earlier in the day, but `book_ok` said 1. I was counting on the H 'T' to block that (it's normally only sent before the open), but one also comes whenever a halt lifts: 33 of them on 17 symbols on 12/30/2019. So the top could be made of just the orders since then, and we'd fire on it.
+- Cause: `book_ok` meant "hasn't lost anything since it was cleared", and bug-24's fix even set it back to 1 on a switch.
+- Fix: the book also has to have seen the System Event 'S' since it was last empty (`book_from_open`). It goes out at 4:00:00 right before the day's 1st order (checked on the real day: 0 book msgs before it). The parser passes S through now, and SYMBOL_STATE bit 12 shows it.
+
+### bug-26: Switching symbols left the old trigger armed
+- Symptom: none in the tests, found going back over everything. Armed to buy at 123.05, software switches symbols, and the new symbol gets bought at anything up to 123.05.
+- Fix: changing `cfg_stock_locate` disarms (writing the same one doesn't).
+
+### bug-27: Msgs a cut packet lost got counted as received
+- Symptom: none in the tests. Expected seq jumped past a whole packet at its header, before its msgs came in. If the packet was cut short, the next one lined up so there was no gap, and the other feed's whole copy got dropped as a repeat. A bad count (say 5000) made the next 5000 msgs look like repeats, with nothing but `dup_count` to show for it.
+- Fix: expected moves 1 msg at a time, as each one finishes. Lost msgs show up as a gap, and a 2nd copy fills them in.
+
+### bug-28: A price between 2 pennies could publish the wrong top
+- Symptom: none (0 of 140 million priced msgs on the real day were off a penny). WALK steps a penny at a time from $1 up, so it would go right past a level at 122.995 and publish 122.99, with `book_ok` still up.
+- Fix: from $1 up, a price that isn't on a penny drops `book_ok`. Half pennies are the ones that could really show up (SEC Rule 612, first business day of Nov 2027), and they always have a nonzero low 2 bits, so the check is 2 bits and not a divide.
+
+### bug-29: CLEAR gave every book memory a 2nd write address
+- Symptom: none in sim, sim doesn't care. bug-24's CLEAR wrote with its own `clear_index`, so each memory had 2 write addresses. LUTRAM has 1 write port, so Vivado has to mux them (right in front of what was already the longest path, `curr_level` into the ladder) or give up on LUTRAM.
+- Fix: CLEAR counts in `curr_bucket` and `curr_level` themselves, so it's 1 address per memory like before.

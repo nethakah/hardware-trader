@@ -11,7 +11,8 @@ package msg_pkg;
         MSG_CXL = 4'd4, // order cancel (X), partial: the order shrinks but keeps its place in line
         MSG_RPL = 4'd5, // order replace (U): old order out, new ref in on the SAME side (loses its place in line)
         MSG_ACT = 4'd6, // stock trading action (H): symbol is trading / halted / paused / quotation only
-        MSG_OPH = 4'd7 // operational halt (h): 1 market center (Nasdaq, BX or PSX) halted or resumed the symbol
+        MSG_OPH = 4'd7, // operational halt (h): 1 market center (Nasdaq, BX or PSX) halted or resumed the symbol
+        MSG_SYS = 4'd8 // system event (S): for the whole market (locate 0), its code is @11 so it lands in order_ref_num[63:56]
     } msgtype_enum;
 
     typedef struct packed{
@@ -39,7 +40,7 @@ package msg_pkg;
         logic[15:0] rsvd2; // reserved for C++ padding
         logic[47:0] timestamp; // @5 ns since 12am
         
-        logic[63:0] order_ref_num; // @11 book key ('U': the ORIGINAL order being replaced) ('H'/'h': the stock symbol, unused)
+        logic[63:0] order_ref_num; // @11 book key ('U': the ORIGINAL order being replaced) ('H'/'h': the stock symbol, unused) ('S': event code in the top byte)
         logic[31:0] shares; // @20 shares to add ('A') / executed shares ('E') / cancelled shares ('X') / new total ('U' @27)
         logic[63:0] stock; // @24 8-char ASCII symbol ('A')
         logic[31:0] price; // @32 raw fixed-point (4 decimals implied) ('U': new price @31)
@@ -54,8 +55,8 @@ package msg_pkg;
             // need EVERY type here, even the ones we don't decode, or we can't skip them and lose framing
             // 6b is enough since the longest message is 50B ('I') and 6b holds up to 63
 
-            // system / admin (skipped, except H and h which gate trading)
-            "S": msg_length = 6'd12; // system event
+            // system / admin (skipped, except S, H and h which gate trading)
+            "S": msg_length = 6'd12; // system event (used: the day's open)
             "R": msg_length = 6'd39; // stock directory
             "H": msg_length = 6'd25; // stock trading action (used: halts)
             "Y": msg_length = 6'd20; // reg SHO restriction
@@ -100,7 +101,8 @@ package msg_pkg;
             "U": decode_type = MSG_RPL;
             "H": decode_type = MSG_ACT; // doesn't touch the book, sets whether we're allowed to trade the symbol
             "h": decode_type = MSG_OPH; // same (lowercase h is its own type, 0x68 vs 'H' 0x48)
-            default: decode_type = MSG_NONE; // the other 14 types never matter to us
+            "S": decode_type = MSG_SYS; // tells the book whether it's been there since the day's first order
+            default: decode_type = MSG_NONE; // the other 13 types never matter to us
         endcase
     endfunction
 
@@ -127,12 +129,12 @@ package msg_pkg;
         input logic[63:0] order_ref
     );
         logic[15:0] folded;
-        // use XOR folding to get 64b key into a 12b bucket number (mix all 64 bits)
+        // use XOR folding to get 64b key into a 10b bucket number (mix all 64 bits)
         folded = order_ref[15:0]
                  ^ order_ref[31:16]
                  ^ order_ref[47:32]
                  ^ order_ref[63:48];
-        // NOTE: DO NOT just take the low 12b of order_ref bc NASDAQ assigns refs sequentially which is a problem for bursts of Adds
+        // NOTE: DO NOT just take the low 10b of order_ref bc NASDAQ assigns refs sequentially which is a problem for bursts of Adds
         
         hash_order_ref = folded[BOOK_ADDR_WIDTH-1:0];
     endfunction
@@ -182,6 +184,14 @@ package msg_pkg;
         else begin
             tick_away = (price >= ONE_DOLLAR) ? price + PENNY : price + SUB_PENNY;
         end
+    endfunction
+
+    // a price the ladder can't hold: from $1 up it has to be a whole penny, and WALK would step right past a level in between
+    // pennies are multiples of 4 (in $0.0001s) and half pennies never are, so 2 bits catch the SEC's $0.005 tick (Nov 2027)
+    function automatic logic off_tick(
+        input logic[31:0] price
+    );
+        off_tick = (price >= ONE_DOLLAR) && (price[1:0] != 2'd0);
     endfunction
 
     // flat widths for mem declarations because Vivado RAM interface needs plain `logic[W-1:0] mem[DEPTH]` look

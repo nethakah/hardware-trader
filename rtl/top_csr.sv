@@ -65,6 +65,7 @@ module top_csr #(
     input logic symbol_trading,
     input logic book_ok,
     input logic book_clearing,
+    input logic book_from_open,
     input logic gap_detected, // 1 cycle pulse from the deframer, trips the kill switch
     input logic frame_error, // 1 cycle pulse from the deframer or parser, trips the kill switch
     input logic[31:0] dup_count,
@@ -86,10 +87,10 @@ module top_csr #(
     localparam logic[5:0] REG_SPREAD = 6'h0C; // R;
     localparam logic[5:0] REG_FIRE_COUNT = 6'h0D; // R; orders released
     localparam logic[5:0] REG_PACKET_COUNT = 6'h0E; // R; packets deframed
-    localparam logic[5:0] REG_GAP_COUNT = 6'h0F; // R; packets lost to gaps
+    localparam logic[5:0] REG_GAP_COUNT = 6'h0F; // R; msgs lost to gaps
     localparam logic[5:0] REG_MISS_COUNT = 6'h10; // R; E/D for an unknown order
     localparam logic[5:0] REG_OVERFLOW_COUNT = 6'h11; // R; L3 bucket full when trying to insert
-    localparam logic[5:0] REG_LEVEL_COLLISION = 6'h12; // R; 2 prices hashed to 1 L2 slot
+    localparam logic[5:0] REG_LEVEL_COLLISION = 6'h12; // R; prices the ladder couldn't hold (2 on 1 slot, or not a whole penny)
     localparam logic[5:0] REG_FIRE_LATENCY = 6'h13; // R; cycles, most recent fire
     localparam logic[5:0] REG_LATENCY_MIN = 6'h14; // R; cycles, best latency we got
     localparam logic[5:0] REG_LATENCY_MAX = 6'h15; // R; cycles, worst latency we got
@@ -99,7 +100,7 @@ module top_csr #(
     // REG_CONTROL [4]=R; disarmed by a packet or msg whose framing broke
     localparam logic[5:0] REG_DUP_COUNT = 6'h18; // R; packets dropped as repeats
     localparam logic[5:0] REG_MSG_ERROR_COUNT = 6'h19; // R; msgs dropped because their type or length didn't match
-    // REG_SYMBOL_STATE [10]=book ok (no miss, overflow or collision since reset)
+    // REG_SYMBOL_STATE [10]=book ok (saw the open and hasn't lost an order since) [11]=book clearing [12]=saw the open
     localparam logic[1:0] RESP_OKAY = 2'b00; // response code (tell master whether it worked)
 
     logic[5:0] write_index;
@@ -130,8 +131,8 @@ module top_csr #(
     // exchange we can't tell new liquidity from liquidity we already went after, so the same order never goes out twice
     logic fire_tripped;
 
-    // HI = disarmed by broken framing. a truncated packet loses msgs without the next seq showing a gap,
-    // so the gap check alone never sees it
+    // HI = disarmed by broken framing. a cut packet's lost msgs only show as a gap once another packet comes,
+    // and a msg the parser threw out never does
     logic frame_tripped;
 
     always_ff @(posedge clk) begin
@@ -187,6 +188,10 @@ module top_csr #(
                     end
                     REG_STOCK_LOCATE: begin
                         cfg_stock_locate <= w_data[15:0];
+                        // the trigger price was picked for the old symbol, so it can't stay live on the new one
+                        if (w_data[15:0] != cfg_stock_locate) begin
+                            cfg_armed <= '0;
+                        end
                     end
                     default: ;
                 endcase
@@ -307,7 +312,7 @@ module top_csr #(
                         s_axi_rdata <= msg_error_count;
                     end
                     REG_SYMBOL_STATE: begin
-                        s_axi_rdata <= {20'd0, book_clearing, book_ok, symbol_trading, nasdaq_op_halted, trading_state};
+                        s_axi_rdata <= {19'd0, book_from_open, book_clearing, book_ok, symbol_trading, nasdaq_op_halted, trading_state};
                     end
                     default: begin
                         s_axi_rdata <= '0;
@@ -351,6 +356,10 @@ module top_csr #(
         @(posedge clk) disable iff (!rst_n)
         frame_error |=> !cfg_armed
     ) else $error("broken framing didn't disarm");
+    assert property(
+        @(posedge clk) disable iff (!rst_n)
+        !$stable(cfg_stock_locate) |-> !cfg_armed
+    ) else $error("still armed after a symbol change");
     // config only changes when software writes it (armed can also drop on a gap or a fire)
     assert property(
         @(posedge clk) disable iff (!rst_n)

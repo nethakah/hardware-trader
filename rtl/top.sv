@@ -115,6 +115,7 @@ module top
     logic nasdaq_op_halted;
     logic book_ok;
     logic book_clearing;
+    logic book_from_open;
 
     // latency measurement/tracker via timestamps since software cant time ns events
     logic[31:0] cycle_count; // 1 tick per core_clk
@@ -123,9 +124,10 @@ module top
     logic[31:0] fire_latency_cycles; // cycles from the last byte of the msg that fired to the fire
     logic[31:0] fire_latency_min;
     logic[31:0] fire_latency_max;
-    logic[31:0] packet_latency_cycles; // first byte of the packet reaching core domain to fire
-                                       // NOT pipeline depth, moreso dominated by how long bytes take to arrive
-                                       // in TB this reflects DMA:core clock ratio; in hardware this reflects PS AXI-HP clock.
+    // first byte of the packet reaching core domain to fire
+    // NOT pipeline depth, moreso dominated by how long bytes take to arrive
+    // in TB this reflects DMA:core clock ratio; in hardware this reflects PS AXI-HP clock
+    logic[31:0] packet_latency_cycles;
 
     logic[31:0] curr_latency;
     assign curr_latency = cycle_count - order_ingress_cycle;
@@ -212,6 +214,7 @@ module top
         .symbol_trading(symbol_trading),
         .book_ok(book_ok),
         .book_clearing(book_clearing),
+        .book_from_open(book_from_open),
         .gap_detected(gap_detected),
         .frame_error(deframer_frame_error || parser_msg_error),
         .dup_count(dup_count),
@@ -305,7 +308,7 @@ module top
         // out (decoded msg to book)
         .m_axis_tdata(parser_tdata),
         .m_axis_tvalid(parser_tvalid),
-        // in (backpressure fromm book)
+        // in (backpressure from book)
         .m_axis_tready(parser_tready),
 
         .msg_error(parser_msg_error),
@@ -341,6 +344,7 @@ module top
         .symbol_trading(symbol_trading),
         .book_ok(book_ok),
         .book_clearing(book_clearing),
+        .book_from_open(book_from_open),
 
         // out (status/checks signals)
         .overflow_count(overflow_count),

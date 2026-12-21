@@ -1,7 +1,7 @@
 # Hardware Trader (Nasdaq)
 An FPGA trading pipeline for Nasdaq TotalView-ITCH 5.0 on a Xilinx ZCU104. Market data goes in, the order book gets rebuilt in hardware, and a preloaded order fires when the book hits the thresholds software set. Software only sets those thresholds and reads counters over AXI-Lite. Every trading decision happens in the fabric.
 
-It decides in 8 cycles at 240 MHz (33.3 ns), from the last byte of an ITCH message to the order firing. The end goal is a trading system that's formally verified, not just simulated.
+It decides in 8 cycles when the message is a new order (9 for an execute, cancel or delete, 12 for a replace), from its last byte reaching the core clock to the order firing. At 240 MHz, 8 cycles is 33.3 ns. The last Vivado build was in August and the RTL has grown since, so 240 MHz needs a new run. The end goal is a trading system that's formally verified, not just simulated.
 
 ## How it works
 ![datapath](docs/datapath.png)
@@ -10,7 +10,7 @@ Green wires are status (an FSM branches on them), yellow are control (an FSM dri
 
 1. Packets come out of DDR4 through an AXI-DMA on a 100 MHz clock.
 2. An async FIFO moves them over to the 240 MHz core clock.
-3. The deframer strips the MoldUDP64 header and checks sequence numbers, so every message gets applied exactly once. A repeated packet (UDP, or A/B feeds) gets dropped, and a gap means lost packets, so it disarms. It marks the last byte of every message for the parser.
+3. The deframer strips the MoldUDP64 header and checks sequence numbers, so every message gets applied exactly once. A repeated packet (UDP, or A/B feeds) gets dropped, and a gap means lost messages, so it disarms. It marks the last byte of every message for the parser.
 4. The parser turns ITCH bytes into 1 message struct. A message only goes through when its type's length and that boundary agree, so 1 bad byte can only cost 1 message.
 5. The order book tracks every order for 1 symbol. L3 is a hash table of orders (1024 buckets, 4 wide, all 4 checked at once). L2 is a price ladder per side, indexed by tick. L1 is the best bid and ask.
 6. trade_signal fires the preloaded order when price, size and spread are all good and nothing says stop.
@@ -19,8 +19,10 @@ Green wires are status (an FSM branches on them), yellow are control (an FSM dri
 ## When it won't fire
 Anything uncertain counts as a no:
 - The symbol isn't confirmed trading: no Stock Trading Action (H) saying 'T' yet, or it's halted market-wide (H) or on Nasdaq itself (Operational Halt, h).
-- There was a sequence gap, or a packet or message whose framing broke (a truncated packet loses messages without showing a gap). Software has to look and re-arm.
-- The book lost an order (a miss, a full bucket or a ladder collision). Only a reset or a symbol switch fixes that, since both wipe the book.
+- There was a sequence gap, or a packet or message whose framing broke. Software has to look and re-arm.
+- The book isn't whole. Either it wasn't there for the day's open (System Event 'S'), so it's missing orders, or it lost one since (an unknown order, a full bucket, or a price the ladder can't hold).
+- The bid is at or above the ask, which means the book is wrong.
+- Software switched to another stock. That wipes the book and disarms, since the trigger price was for the old one.
 - It already fired. Every fire disarms until software re-arms, until there's a real risk gate.
 
 ## FSMs
@@ -36,6 +38,7 @@ Reads each UDP packet byte by byte, checks its sequence number, and hands every 
 - `old`: we've already seen everything in it.
 - `header_only`: a packet with no messages (a heartbeat).
 - `gap check`: if messages were skipped, count the gap and disarm.
+- `msg done`: that's 1 more message we have, so expect the next one.
 
 ### itch_parser
 Reads a message's type byte, fills in its fields one byte at a time, and hands the finished message to the book.
@@ -52,6 +55,7 @@ Applies each message to the book (add, execute, delete, replace) and finds the n
 ![order_book FSM](docs/order_book_fsm.png)
 
 - `accept`: a message for our stock just came in (`msg`).
+- `MSG_SYS`: a System Event. 'S' comes right before the day's first order.
 - `ladder`: the price levels on the order's side (bids or asks).
 - `top_leaving`: the best price just emptied, so WALK looks for the next one.
 - `walk_done`: WALK found it, or checked every price.
@@ -79,8 +83,11 @@ Applies each message to the book (add, execute, delete, replace) and finds the n
 - [x] Multi-symbol sizing on a real day (symbols x levels x spare slots vs on-chip memory and DRAM traffic)
 - [x] Deframer and parser hardening (drop old or duplicate packets, full rate, resync on every msg boundary)
 - [x] Latency measured from the message that fired, and the book wipes itself on reset or a symbol switch
+- [x] Only trades on a book that's been there since the open
+- [ ] New Vivado build of the current RTL (the last one is from August)
 - [ ] Formal proofs of the SVAs (SymbiYosys or JasperGold)
 - [ ] L3 into URAM and a bigger ladder (a real day peaks at 37,068 orders and 4,227 levels a side in one symbol)
+- [ ] Half-penny prices (an SEC rule for Nov 2027). For now one just stops the book from trading
 - [ ] Multi-symbol: the busiest 100 symbols, top 25 levels each on chip, the rest in DRAM
 - [ ] ASIC flow with Genus/Innovus to find PPA in SRAM instead of LUTRAM
 - [ ] Scatter-gather DMA for a real throughput number

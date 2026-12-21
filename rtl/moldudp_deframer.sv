@@ -44,7 +44,7 @@ module moldudp_deframer
     logic[3:0] byte_count; // pos in current field
     logic[15:0] msg_count; // msgs left in this packet
     logic[15:0] curr_msg_len; // bytes left in curr msg
-    logic[63:0] expected_sequence; // prev seq + prev count
+    logic[63:0] expected_sequence; // seq of the next msg we don't have (only moves past a msg once all of it came in)
     logic first_packet; // suppress the gap check on the first packet (unnecessary/bug)
 
     // msgs at the front of this packet that were already applied from an earlier one (they get walked, not passed on)
@@ -158,7 +158,6 @@ module moldudp_deframer
                                 // runs past expected: walk the msgs we have, pass the new ones
                                 else begin
                                     skip_msgs <= 16'(expected_sequence - sequence_num);
-                                    expected_sequence <= packet_end;
                                     if (s_axis_tlast) begin
                                         packet_error <= 1'b1;
                                         frame_error <= 1'b1;
@@ -171,16 +170,15 @@ module moldudp_deframer
                             end
                             else begin
                                 // GAP CHECK HERE!!!
-                                // next packet's seq must equal the prev packet's seq + its msg count
+                                // next packet's seq must equal the prev packet's seq + the msgs that came in
                                 if (!first_packet && sequence_num != expected_sequence) begin
                                     gap_detected <= 1'b1;
                                     gap_count <= gap_count + sequence_num[31:0] - expected_sequence[31:0];
                                 end
 
-                                // msg_count low byte still on wire this cycle
-                                // build full count fom high byte + s_axis_tdata
-                                // a heartbeat's seq is the next msg's seq, so it moves expected by 0 (and 0xFFFF isn't a count)
-                                expected_sequence <= packet_end;
+                                // caught up to this packet's start, PASS_DATA moves it from here 1 msg at a time
+                                // so whatever a cut packet or a bad count claims but never sends still counts as missing
+                                expected_sequence <= sequence_num;
 
                                 if (header_only) begin
                                     if (!s_axis_tlast) begin
@@ -257,6 +255,9 @@ module moldudp_deframer
                         if (curr_msg_len == 16'd1) begin
                             if (skip_msgs != 16'd0) begin
                                 skip_msgs <= skip_msgs - 16'd1;
+                            end
+                            else begin
+                                expected_sequence <= expected_sequence + 64'd1;
                             end
                             if (msg_count == 16'd1) begin // final msg in pckaet
                                 if (!s_axis_tlast) begin
@@ -381,6 +382,15 @@ module moldudp_deframer
             @(posedge clk) disable iff (!rst_n)
             (sva_passing_end && sva_passed_any) |-> (sva_msg_seq > sva_last_passed)
         ) else $error("passed a msg whose seq was already applied");
+        // and it's exactly the one we're waiting for, so nothing gets skipped silently either
+        assert property(
+            @(posedge clk) disable iff (!rst_n)
+            sva_passing_end |-> (sva_msg_seq == expected_sequence)
+        ) else $error("passed a msg that isn't the next one expected");
+        assert property(
+            @(posedge clk) disable iff (!rst_n)
+            sva_passing_end |=> (expected_sequence == $past(expected_sequence) + 64'd1)
+        ) else $error("a whole msg came in but expected didn't move past it");
     `endif
 
 endmodule

@@ -111,7 +111,7 @@ module async_fifo #(
     // we infer LUTRAM here which is negligible at 16 depth
     // might need to consider sync if depth grows
     // index w lower bits only bc MSB is a lap counter
-    // this is FWFT (First-Word Fall-Thru) elaborated in /docs/log.md
+    // this is FWFT (First-Word Fall-Thru) elaborated in build_logs/journal.md
     assign r_data = mem[r_ptr_bnry[ADDR_WIDTH-1:0]];
 
     always_ff @(posedge r_clk) begin

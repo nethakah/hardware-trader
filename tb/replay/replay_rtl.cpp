@@ -272,6 +272,7 @@ int main(int argc, char **argv){
 
     // what the RTL's trading state should be (from H/h, same rules as the spec)
     uint8_t h_state = 0; // no H yet
+    bool opened = false; // S 'S' went by
     bool nasdaq_op_halted = false;
 
     std::vector<std::vector<uint8_t>> pending; // our msgs waiting to go out in the next packet
@@ -314,12 +315,14 @@ int main(int argc, char **argv){
             }
 
             bool trading = (h_state == 'T') && !nasdaq_op_halted;
+            bool ok = opened && dut->miss_count == 0 && dut->overflow_count == 0 && dut->level_collision_count == 0;
             if (dut->best_bid_price == model.best_bid_price()
                 && dut->best_bid_shares == model.best_bid_shares()
                 && dut->best_ask_price == model.best_ask_price()
                 && dut->best_ask_shares == model.best_ask_shares()
                 && dut->miss_count == model.get_miss_count()
-                && dut->symbol_trading == trading){
+                && dut->symbol_trading == trading
+                && dut->rootp->top__DOT__book_ok == ok){
                 return true;
             }
 
@@ -332,6 +335,7 @@ int main(int argc, char **argv){
             std::printf("ask shares: rtl %u model %u\n", (unsigned)dut->best_ask_shares, model.best_ask_shares());
             std::printf("misses: rtl %u model %u\n", (unsigned)dut->miss_count, model.get_miss_count());
             std::printf("trading: rtl %u expected %u\n", (unsigned)dut->symbol_trading, (unsigned)trading);
+            std::printf("book ok: rtl %u expected %u\n", (unsigned)dut->rootp->top__DOT__book_ok, (unsigned)ok);
             mismatch = true;
             return false;
         };
@@ -349,7 +353,8 @@ int main(int argc, char **argv){
                 }
                 continue;
             }
-            if (read_u16_bigendian(&msg[1]) != locate){ //@1
+            // S has locate 0 (it's for the whole market), and the book needs the opening one
+            if (type != 'S' && read_u16_bigendian(&msg[1]) != locate){ //@1
                 continue;
             }
 
@@ -359,6 +364,9 @@ int main(int argc, char **argv){
             }
             else if (type == 'H'){
                 h_state = msg[19]; //@19 trading state
+            }
+            else if (type == 'S'){
+                opened = opened || (msg[11] == 'S'); //@11 event code
             }
             else if (type == 'h'){
                 if (msg[19] == 'Q'){ //@19 market code, Q = Nasdaq
@@ -398,7 +406,7 @@ int main(int argc, char **argv){
     }
 
     std::printf("\nsent %llu msgs for %s in %llu packets:", (unsigned long long)sent, argv[2], (unsigned long long)packets);
-    for (char t : {'A', 'F', 'E', 'C', 'X', 'D', 'U', 'H', 'h'}){
+    for (char t : {'A', 'F', 'E', 'C', 'X', 'D', 'U', 'H', 'h', 'S'}){
         std::printf(" %c=%llu", t, (unsigned long long)sent_by_type[(uint8_t)t]);
     }
     std::printf("\n");

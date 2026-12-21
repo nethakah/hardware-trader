@@ -16,7 +16,7 @@ module trade_signal
     input logic[31:0] msg_ingress_cycle, // stamps of the msg behind book_valid
     input logic[31:0] msg_packet_cycle,
     input logic symbol_trading, // from H/h: 0 = halted, paused, or no H seen yet (never fire)
-    input logic book_ok, // from the book: 0 = it lost an order somewhere, so its top can't be trusted (never fire)
+    input logic book_ok, // from the book: 0 = it lost an order or missed the open, so its top can't be trusted (never fire)
 
     // cfg_* configuration ports (to be written in software over AXI4-lite)
     input logic cfg_armed, // 1=go, 0=killswitch
@@ -41,9 +41,10 @@ module trade_signal
 
 
 // make sure there is actually a market right now (not at baseline values)
+// a bid at or above the ask can't really be sitting there (it would've traded), so that's a wrong book, not a market
 logic market_valid;
 always_comb begin
-    if (best_bid_price == '0 || best_ask_price == 32'hFFFFFFFF) begin
+    if (best_bid_price == '0 || best_ask_price == 32'hFFFFFFFF || best_bid_price >= best_ask_price) begin
         market_valid = '0;
     end
     else begin
@@ -136,10 +137,11 @@ end
 // correctness assertions
 `ifdef SIM
 
-    assume property( // i.e. REQUIRES()
+    // checked here instead of assumed about the book (an assume would hide the crossed case from a formal tool)
+    assert property(
         @(posedge clk) disable iff (!rst_n)
-        market_valid |-> (best_ask_price > best_bid_price)
-    ) else $error("order book has a crossed or locked market (bid >= ask so it should've processed)");
+        order_fire |-> $past(best_ask_price > best_bid_price)
+    ) else $error("fired on a crossed or locked market");
 
     assert property(
         @(posedge clk) disable iff (!rst_n)

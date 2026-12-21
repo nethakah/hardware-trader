@@ -29,7 +29,7 @@ REG_FIRE_LATENCY = 0x4C
 REG_LATENCY_MIN = 0x50
 REG_LATENCY_MAX = 0x54
 REG_INGEST_LATENCY = 0x58
-REG_SYMBOL_STATE = 0x5C # [7:0] last H state, [8] Nasdaq op halt, [9] allowed to trade, [10] book ok, [11] book clearing
+REG_SYMBOL_STATE = 0x5C # [7:0] last H state, [8] Nasdaq op halt, [9] allowed to trade, [10] book ok, [11] book clearing, [12] saw the open
 REG_DUP_COUNT = 0x60 # packets dropped as repeats
 REG_MSG_ERROR_COUNT = 0x64 # msgs dropped because their type or length didn't match
 
@@ -120,8 +120,8 @@ print(f'level_collision = {csr.read(REG_LEVEL_COLLISION)}')
 state = csr.read(REG_SYMBOL_STATE)
 h_state = chr(state & 0xFF) if (state & 0xFF) != 0 else 'none yet'
 print(f'trading_state = {h_state}; nasdaq_op_halt = {(state >> 8) & 1}; allowed_to_trade = {(state >> 9) & 1}')
-# [10] drops on the first miss / overflow / collision and stays down until a reset or a symbol switch
-print(f'book_ok = {(state >> 10) & 1}')
+# [10] needs the opening S 'S' [12], then drops on the first miss / overflow / collision and stays down
+print(f'book_ok = {(state >> 10) & 1}; saw_open = {(state >> 12) & 1}')
 
 # hardware timestamps measured in fabric and given over axi-lite
 cycles = csr.read(REG_FIRE_LATENCY)

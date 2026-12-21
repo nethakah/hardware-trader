@@ -415,9 +415,27 @@ static inline void build_operational_halt(uint8_t *dest, const OperationalHalt &
     ENSURES(dest[0] == 'h');
 }
 
+// S (12B): system event, for the whole market (locate is always 0)
+static constexpr size_t SYSTEM_EVENT_LEN = 12;
+static inline void build_system_event(uint8_t *dest, char event, uint64_t timestamp)
+{
+    REQUIRES(dest != nullptr);
+    REQUIRES(timestamp <= 0xFFFFFFFFFFFFULL);
+    //
+
+    dest[0] = 'S';
+    write_u16_bigendian(&dest[1], 0);
+    write_u16_bigendian(&dest[3], 0);
+    write_u48_bigendian(&dest[5], timestamp);
+    dest[11] = (uint8_t)event; //@11 'O' start of msgs / 'S' start of system hours (orders start here) / 'Q' 9:30 / 'M' 16:00 / 'E' / 'C'
+
+    //
+    ENSURES(dest[0] == 'S');
+}
+
 // TYPES THE PIPELINE NEVER USES
 // every ITCH 5.0 type the parser drops, with its length (spec section 1), for testing that it skips them
-// (H and h used to be here, now they gate trading)
+// (H, h and S used to be here, now they gate trading)
 static constexpr size_t ITCH_MAX_MSG_LEN = 50; // longest message is NOII ('I')
 
 struct SkipType{
@@ -425,7 +443,7 @@ struct SkipType{
     size_t len;
 };
 static constexpr SkipType SKIP_TYPES[] = {
-    {'S', 12}, {'R', 39}, {'Y', 20}, {'L', 26}, {'V', 35}, {'W', 12}, {'K', 28},
+    {'R', 39}, {'Y', 20}, {'L', 26}, {'V', 35}, {'W', 12}, {'K', 28},
     {'J', 35}, {'P', 44}, {'Q', 40}, {'B', 19}, {'I', 50}, {'N', 20}, {'O', 48}
 };
 static constexpr size_t NUM_SKIP_TYPES = sizeof(SKIP_TYPES) / sizeof(SKIP_TYPES[0]);
@@ -442,6 +460,7 @@ static inline size_t itch_msg_len(uint8_t type){
         case 'U': return ORDER_REPLACE_LEN;
         case 'H': return TRADING_ACTION_LEN;
         case 'h': return OPERATIONAL_HALT_LEN;
+        case 'S': return SYSTEM_EVENT_LEN;
         default: break;
     }
     for (size_t i = 0; i < NUM_SKIP_TYPES; i++){

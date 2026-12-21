@@ -688,6 +688,64 @@ static void test_full_rate(Vmoldudp_deframer *dut){
     check(cycles_run, (int)n, "every byte in on its own cycle, no stalls");
 }
 
+// expected only moves past a msg that really came in, so what a cut packet lost still counts as lost
+static void test_truncated_counts_as_missing(){
+    std::printf("TESTING: msgs a cut packet lost show up as a gap, and the other feed's copy fills them in\n");
+    uint8_t out[8192], p[256];
+    uint64_t refs[3] = {100, 101, 102};
+    uint64_t next[1] = {103};
+    size_t one_msg = 2 + ORDER_DELETE_LEN;
+
+    // the next packet shows the gap
+    Vmoldudp_deframer *dut = new Vmoldudp_deframer;
+    reset(dut);
+    size_t out_len = 0;
+    size_t n = build_d_packet(p, 1000, 3, refs, 3);
+    feed_bytes(dut, p, n - one_msg - 5, out, &out_len); // 100 whole, 101 cut, 102 never came
+    check(frame_errors, 1, "frame_error pulse");
+    n = build_d_packet(p, 1003, 1, next, 1);
+    feed_bytes(dut, p, n, out, &out_len);
+    drain(dut, out, &out_len);
+    check(dut->gap_count, 2, "101 and 102 are missing");
+    dut->final();
+    delete dut;
+
+    // or the same packet comes again whole (the B feed)
+    dut = new Vmoldudp_deframer;
+    reset(dut);
+    out_len = 0;
+    n = build_d_packet(p, 1000, 3, refs, 3);
+    feed_bytes(dut, p, n - 2*one_msg, out, &out_len); // only 100
+    feed_bytes(dut, p, n, out, &out_len);
+    n = build_d_packet(p, 1003, 1, next, 1);
+    feed_bytes(dut, p, n, out, &out_len);
+    drain(dut, out, &out_len);
+    check(out_len, ORDER_DELETE_LEN*4, "100-103 each came out once");
+    if (out_len == ORDER_DELETE_LEN*4){
+        for (int k = 0; k < 4; k++){
+            check(out_ref(out, k), 100 + k, "in order");
+        }
+    }
+    check(dut->gap_count, 0, "nothing missing after the copy");
+    dut->final();
+    delete dut;
+
+    // a header with a bad count (says 5000) can't make every later packet look like a repeat
+    dut = new Vmoldudp_deframer;
+    reset(dut);
+    out_len = 0;
+    n = build_d_packet(p, 1000, 5000, refs, 1);
+    feed_bytes(dut, p, n, out, &out_len);
+    uint64_t r2[1] = {101};
+    n = build_d_packet(p, 1001, 1, r2, 1);
+    feed_bytes(dut, p, n, out, &out_len);
+    drain(dut, out, &out_len);
+    check(out_len, ORDER_DELETE_LEN*2, "the next packet still goes through");
+    check(dut->dup_count, 0, "and isn't dropped as a repeat");
+    dut->final();
+    delete dut;
+}
+
 int main(int argc, char **argv){
     Verilated::commandArgs(argc, argv);
     Vmoldudp_deframer *dut = new Vmoldudp_deframer;
@@ -709,6 +767,7 @@ int main(int argc, char **argv){
     test_short_header(dut);
     test_msg_tlast(dut);
     test_full_rate(dut);
+    test_truncated_counts_as_missing();
 
     std::printf("\n%s (Failures: %d)\n",
                 failures ? "FAILED" : "PASSED", failures);

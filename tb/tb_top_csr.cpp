@@ -553,6 +553,26 @@ static void test_write_data_first(){
     delete dut;
 }
 
+// the trigger price was picked for the old symbol, so it can't stay live on the new one
+static void test_symbol_change_disarms(){
+    std::printf("TEST12: changing the symbol disarms\n");
+    Vtop_csr *dut = fresh_dut();
+
+    axi_write(dut, REG_STOCK_LOCATE, 1);
+    axi_write(dut, REG_CONTROL, 0x3);
+    check(dut->cfg_armed, 1, "armed");
+    axi_write(dut, REG_STOCK_LOCATE, 1);
+    check(dut->cfg_armed, 1, "writing the same symbol changes nothing");
+    axi_write(dut, REG_STOCK_LOCATE, 2);
+    check(dut->cfg_armed, 0, "a new symbol disarms");
+    check(dut->cfg_stock_locate, 2, "and the switch went through");
+    axi_write(dut, REG_CONTROL, 0x3);
+    check(dut->cfg_armed, 1, "software can re-arm");
+
+    dut->final();
+    delete dut;
+}
+
 int main(int argc, char **argv){
     Verilated::commandArgs(argc, argv);
 
@@ -567,6 +587,7 @@ int main(int argc, char **argv){
     test_gap_trips_kill_switch();
     test_fire_disarms();
     test_frame_error_disarms();
+    test_symbol_change_disarms();
 
     std::printf("\n%s (Failures: %d)\n",
                 failures ? "FAILED" : "PASSED", failures);

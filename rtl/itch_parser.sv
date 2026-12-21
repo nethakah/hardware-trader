@@ -10,15 +10,15 @@ module itch_parser
     // Slave - raw ITCH byte stream in
     // transfer only on tvalid && tready
     input logic[7:0] s_axis_tdata, // 1 ITCH byte
-    input logic       s_axis_tvalid, // upstream (MoldUDP64 deframer or tb): validate byte is real
-    input logic       s_axis_tlast, // last byte of 1 msg, from MoldUDP's length field
+    input logic s_axis_tvalid, // upstream (MoldUDP64 deframer or tb): validate byte is real
+    input logic s_axis_tlast, // last byte of 1 msg, from MoldUDP's length field
     input logic[63:0] s_axis_tuser, // {packet start cycle, byte arrival cycle}, from the deframer
-    output logic      s_axis_tready, // us: always 1 for now (we can always accept 1 byte)
+    output logic s_axis_tready, // us: LO while a finished msg waits on a full skid buffer
 
     // Master - parsed msg out
-    output msg_t      m_axis_tdata, // 480b packed msg
-    output logic      m_axis_tvalid, // us: bundle is valid
-    input logic       m_axis_tready, // downstream (orderbook): it can accept stuff
+    output msg_t m_axis_tdata, // 544b packed msg
+    output logic m_axis_tvalid, // us: bundle is valid
+    input logic m_axis_tready, // downstream (orderbook): it can accept stuff
 
     output logic msg_error, // 1 cycle pulse: a msg whose type or length didn't match its boundary got dropped
     output logic[31:0] msg_error_count
@@ -226,7 +226,7 @@ module itch_parser
                         // curr_len = total bytes
                         // the type's length and MoldUDP's boundary have to agree, or the msg can't be trusted
                         if (byte_index == curr_len - 6'd1 && s_axis_tlast) begin
-                            // only hand the book what changes it; S, R, P, etc. are consumed and dropped here
+                            // only hand the book what it uses; R, P, Q, etc. are consumed and dropped here
                             if (fsm_tdata.msg_type != MSG_NONE) begin
                                 fsm_tvalid <= 1'b1;
                             end
