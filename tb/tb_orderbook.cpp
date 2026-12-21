@@ -818,8 +818,7 @@ static void test_symbol_switch_blocks(){
 
 // a next level more than 1024 ticks away, sitting in the ladder's last slot (1023), still gets found:
 // - asks: 1122300 is 1198 ticks up, so the walk sees every slot once without an exact hit and takes the best it saw
-// - bids: the walk from $3.40 crosses $1 and never reaches slot 1023 (240 penny ticks, then 784 sub-penny ones),
-//   so only the full rescan can find 8191 there ($0.8191, and under $1 the slot is the price's low 10 bits)
+// - bids: the walk from $3.40 crosses $1 and never reaches slot 1023 (240 penny ticks, then 784 sub-penny ones), so only the full rescan can find 8191 there ($0.8191, and under $1 the slot is the price's low 10 bits)
 static void test_rescan_finds_last_slot(){
     std::printf("TEST33: a level far from the top, in the ladder's last slot, gets found (walk and full rescan)\n");
     Vorder_book *dut = fresh_dut();

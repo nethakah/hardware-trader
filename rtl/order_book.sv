@@ -65,7 +65,7 @@ module order_book
     // ADD (4): IDLE -> READ_BUCKET -> FIND_ORDER -> UPDATE
     // E/D (5): IDLE -> READ_BUCKET -> FIND_ORDER -> READ_LEVEL -> UPDATE
     // U (8): the E/D path on the old ref, then READ_BUCKET -> FIND_ORDER -> UPDATE again as an ADD on the new ref
-    //        (+ RESCAN between the 2 halves if the old order was the last one at the top level)
+    // U whose old order was the last one at the top level: WALK (and maybe RESCAN) between the 2 halves
     // top level emptied: UPDATE -> WALK (1 cycle per tick to the next level) -> RESCAN only if nothing within 1024 ticks
 
     logic[BUCKET_BITS-1:0] book_mem[NUM_BUCKETS]; // L3 table - 1 read for whole bucket

@@ -24,7 +24,7 @@ module trade_signal
     input logic[31:0] cfg_trigger_price, // at this price or better
     input logic[31:0] cfg_order_shares, // size of preloaded order
     input logic[31:0] cfg_spread_max, // only if market isn't messy (== ask - bid)
-    input logic[31:0] cfg_size_min, //  only if enough shares
+    input logic[31:0] cfg_size_min, // only if enough shares
 
     // preloaded order (push what we pull from cfg_* from software)
     output logic order_fire, // pulse

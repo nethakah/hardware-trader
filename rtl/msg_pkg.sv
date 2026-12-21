@@ -29,22 +29,22 @@ package msg_pkg;
 
         logic[63:0] new_order_ref_num; // @19 new ref the order goes by after a replace ('U')
 
-        logic[26:0] rsvd0;         // reserved for C++ padding
-        logic is_buy;               // @19 1='B'=Buy, 0='S'=Sell
-        msgtype_enum msg_type;      // @0 add/execute/delete
+        logic[26:0] rsvd0; // reserved for C++ padding
+        logic is_buy; // @19 1='B'=Buy, 0='S'=Sell
+        msgtype_enum msg_type; // @0 add/execute/delete
         
-        logic[15:0] rsvd1;         // reserved for C++ padding
-        logic[15:0] stock_locate;  // @1 book array index 
+        logic[15:0] rsvd1; // reserved for C++ padding
+        logic[15:0] stock_locate; // @1 book array index
         
-        logic[15:0] rsvd2;         // reserved for C++ padding
-        logic[47:0] timestamp;     // @5 ns since 12am
+        logic[15:0] rsvd2; // reserved for C++ padding
+        logic[47:0] timestamp; // @5 ns since 12am
         
         logic[63:0] order_ref_num; // @11 book key ('U': the ORIGINAL order being replaced) ('H'/'h': the stock symbol, unused)
-        logic[31:0] shares;        // @20 shares to add ('A') / executed shares ('E') / cancelled shares ('X') / new total ('U' @27)
-        logic[63:0] stock;         // @24 8-char ASCII symbol ('A')
-        logic[31:0] price;         // @32 raw fixed-point (4 decimals implied) ('U': new price @31)
-        logic[63:0] match_num;     // @23 match number ('E') (day unique to identify this specific execution)
-    } msg_t; // 480b with padding (so every field starts on a 32-bit boundary)
+        logic[31:0] shares; // @20 shares to add ('A') / executed shares ('E') / cancelled shares ('X') / new total ('U' @27)
+        logic[63:0] stock; // @24 8-char ASCII symbol ('A')
+        logic[31:0] price; // @32 raw fixed-point (4 decimals implied) ('U': new price @31)
+        logic[63:0] match_num; // @23 match number ('E') (day unique to identify this specific execution)
+    } msg_t; // 544b with padding (so every field starts on a 32-bit boundary)
 
     function automatic logic[5:0] msg_length( // bytes
         input logic[7:0] type_byte
@@ -107,8 +107,8 @@ package msg_pkg;
     //
 
     typedef struct packed{
-        logic[13:0] rsvd;      // reserved for C++ padding
-        logic valid;            // slot occupied
+        logic[13:0] rsvd; // reserved for C++ padding
+        logic valid; // slot occupied
         logic is_buy;
         logic[15:0] stock_locate;
         logic[31:0] price;

@@ -45,7 +45,7 @@ static inline void write_u48_bigendian(uint8_t *dest, uint64_t value)
     dest[5] = (uint8_t)(value);
 }
 
-// 8  byte fields (order ref num, match num)
+// 8 byte fields (order ref num, match num)
 static inline void write_u64_bigendian(uint8_t *dest, uint64_t value)
 {
     REQUIRES(dest != nullptr);
