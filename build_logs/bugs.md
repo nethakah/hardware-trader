@@ -163,3 +163,8 @@ Linting: `verilator --lint-only -Wall --top-module modulename rtl/msg_pkg.sv rtl
 ### bug-29: CLEAR gave every book memory a 2nd write address
 - Symptom: none in sim, sim doesn't care. bug-24's CLEAR wrote with its own `clear_index`, so each memory had 2 write addresses. LUTRAM has 1 write port, so Vivado has to mux them (right in front of what was already the longest path, `curr_level` into the ladder) or give up on LUTRAM.
 - Fix: CLEAR counts in `curr_bucket` and `curr_level` themselves, so it's 1 address per memory like before.
+
+### bug-30: Could fire on half of a new order
+- Symptom: none in the tests until I wrote one for it. Armed to buy 100 at 123.05, software writes shares = 500 on its way to 500 at 122.00, the ask hits 123.05, and 500 shares go out at the old price.
+- Cause: AXI-Lite writes 1 register at a time, and every write went straight to the register trade_signal reads.
+- Fix: writes land in shadow registers, and writing REG_COMMIT copies all 6 settings over on 1 clock edge. It also disarms, so software can read them back before arming.

@@ -24,6 +24,8 @@ static constexpr uint32_t REG_ORDER_SHARES = 0x08;
 static constexpr uint32_t REG_SPREAD_MAX = 0x0C;
 static constexpr uint32_t REG_SIZE_MIN = 0x10;
 static constexpr uint32_t REG_STOCK_LOCATE = 0x14;
+static constexpr uint32_t REG_SIDE = 0x18;
+static constexpr uint32_t REG_COMMIT = 0x1C;
 static constexpr uint32_t REG_FIRE_LATENCY = 0x4C;
 static constexpr uint32_t REG_LATENCY_MIN = 0x50;
 static constexpr uint32_t REG_LATENCY_MAX = 0x54;
@@ -247,12 +249,14 @@ static void preload(
     //
 
     axi_write(dut, REG_STOCK_LOCATE, 1);
-    wait_book_ready(dut);
     axi_write(dut, REG_TRIGGER_PRICE, trigger_price);
     axi_write(dut, REG_ORDER_SHARES, order_shares);
     axi_write(dut, REG_SPREAD_MAX, spread_max);
     axi_write(dut, REG_SIZE_MIN, size_min);
-    axi_write(dut, REG_CONTROL, (armed? 0x1 : 0x0) | (side? 0x2 : 0x0));
+    axi_write(dut, REG_SIDE, side ? 1 : 0);
+    axi_write(dut, REG_COMMIT, 1);
+    wait_book_ready(dut);
+    axi_write(dut, REG_CONTROL, armed ? 0x1 : 0x0);
 }
 
 static void push_byte(
@@ -381,6 +385,7 @@ static void test_end2end_book(){
     std::printf("TEST2: on raw packet input, order book state outputs accordingly\n");
     Vtop *dut = fresh_dut();
     axi_write(dut, REG_STOCK_LOCATE, 1);
+    axi_write(dut, REG_COMMIT, 1);
     wait_book_ready(dut);
 
     OrderAdd bid;
@@ -497,6 +502,7 @@ static void test_gap_detection(){
     std::printf("TEST4: sequence gap detected from end to end of pipeline\n");
     Vtop *dut = fresh_dut();
     axi_write(dut, REG_STOCK_LOCATE, 1);
+    axi_write(dut, REG_COMMIT, 1);
     wait_book_ready(dut);
 
     OrderDelete del;
@@ -596,6 +602,7 @@ static void test_real_mix_packet(){
     std::printf("TEST6: packets with a real-day mix of msg types end to end\n");
     Vtop *dut = fresh_dut();
     axi_write(dut, REG_STOCK_LOCATE, 1);
+    axi_write(dut, REG_COMMIT, 1);
     wait_book_ready(dut);
     srand(4242); // skip msg bodies are random; fixed seed so a failure reproduces
 
@@ -822,7 +829,7 @@ static void test_halts_end2end(){
     push_packet(dut, packet, n);
     check(dut->fire_count, 1, "trading now, fires");
     check(axi_read(dut, REG_CONTROL), 0xA, "and the fire disarmed us");
-    axi_write(dut, REG_CONTROL, 0x3); // re-arm so only the halts decide the rest
+    axi_write(dut, REG_CONTROL, 0x1); // re-arm so only the halts decide the rest
 
     // 3) seq 5: H 'H' (news pending), then an even better ask
     n = MOLD_HEADER_LEN;
@@ -945,7 +952,7 @@ static void test_gap_trips_kill_switch(){
     check(axi_read(dut, REG_CONTROL), 0x6, "disarmed, [2] says a gap did it");
 
     // software decides the book is fine and re-arms
-    axi_write(dut, REG_CONTROL, 0x3);
+    axi_write(dut, REG_CONTROL, 0x1);
     check(axi_read(dut, REG_CONTROL), 0x3, "re-armed, gap bit cleared");
 
     // seq 6: a better ask fires now
@@ -1111,7 +1118,7 @@ static void test_one_shot_end2end(){
     check(dut->level_collision_count, 0, "(no collisions, so this isn't book_ok blocking it)");
 
     // software re-arms, the next update fires again
-    axi_write(dut, REG_CONTROL, 0x3);
+    axi_write(dut, REG_CONTROL, 0x1);
     n = MOLD_HEADER_LEN;
     bid.order_ref_num = 110;
     bid.price = 1228000;
@@ -1463,9 +1470,11 @@ static void test_mid_day_start_never_fires(){
     dut = fresh_dut();
     preload(dut, true, true, 1230500, 100, 1000, 50);
     axi_write(dut, REG_STOCK_LOCATE, 2);
+    axi_write(dut, REG_COMMIT, 1);
     wait_book_ready(dut);
-    axi_write(dut, REG_CONTROL, 0x3);
+    axi_write(dut, REG_CONTROL, 0x1);
     axi_write(dut, REG_STOCK_LOCATE, 1);
+    axi_write(dut, REG_COMMIT, 1);
     wait_book_ready(dut);
     check(axi_read(dut, REG_CONTROL) & 1, 0, "the switch disarmed it");
     push_trading_state(dut, 1, 'T');
@@ -1486,7 +1495,7 @@ static uint32_t latency_of(char type){
     size_t n = trigger_packet(packet, false); // seq 2-3: bid 100 at 123.00, ask 200 at 123.05
     push_packet(dut, packet, n);
     check(dut->fire_count, 0, "disarmed while the book gets set up");
-    axi_write(dut, REG_CONTROL, 0x3);
+    axi_write(dut, REG_CONTROL, 0x1);
 
     n = MOLD_HEADER_LEN;
     if (type == 'E'){
@@ -1532,6 +1541,27 @@ static void test_latency_per_type(){
     check(u, 12, "replace: 12 cycles");
 }
 
+// software changes the size of an armed order and the price hits before it's done with the rest
+// it should still be the whole old order, not the old price with the new size
+static void test_half_written_config_never_fires(){
+    std::printf("TEST18: a config change that's only half written never reaches an order\n");
+    Vtop *dut = fresh_dut();
+    preload(dut, true, true, 1230500, 100, 1000, 50); // armed: buy 100 at 123.05 or better
+    push_trading_state(dut, 1, 'T');
+
+    axi_write(dut, REG_ORDER_SHARES, 500); // on the way to 500 at 122.00, the price hasn't been written yet
+
+    uint8_t packet[256];
+    size_t n = trigger_packet(packet, false); // ask at 123.05
+    push_packet(dut, packet, n);
+    check(dut->fire_count, 1, "the old order still fires");
+    check(dut->order_price, 1230500, "at the old price");
+    check(dut->order_shares, 100, "with the old size");
+
+    dut->final();
+    delete dut;
+}
+
 int main(int argc, char **argv){
     Verilated::commandArgs(argc, argv);
 
@@ -1552,6 +1582,7 @@ int main(int argc, char **argv){
     test_latency_with_a_msg_queued_behind();
     test_mid_day_start_never_fires();
     test_latency_per_type();
+    test_half_written_config_never_fires();
 
     std::printf("\n%s (Failures: %d)\n",
                 failures ? "FAILED" : "PASSED", failures);

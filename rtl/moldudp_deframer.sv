@@ -1,6 +1,9 @@
 /* verilator lint_off UNUSEDSIGNAL */
 /* verilator lint_off UNUSEDPARAM */
 
+// takes the MoldUDP64 header off each packet and passes on the ITCH msgs inside, every sequence number exactly once
+// - repeats get dropped, gaps get counted
+// - if a packet's framing breaks, the rest of it gets dropped and the next packet starts clean
 module moldudp_deframer
     import msg_pkg::*;
 (
@@ -44,21 +47,19 @@ module moldudp_deframer
     logic[3:0] byte_count; // pos in current field
     logic[15:0] msg_count; // msgs left in this packet
     logic[15:0] curr_msg_len; // bytes left in curr msg
-    logic[63:0] expected_sequence; // seq of the next msg we don't have (only moves past a msg once all of it came in)
-    logic first_packet; // suppress the gap check on the first packet (unnecessary/bug)
+    logic[63:0] expected_sequence; // seq of the next msg we need
+    logic first_packet; // nothing to compare the first packet to
 
-    // msgs at the front of this packet that were already applied from an earlier one (they get walked, not passed on)
+    // msgs at the front of this packet that we already have
     logic[15:0] skip_msgs;
 
-    // full msg count on the count field's last byte (high byte already in msg_count)
-    // 0 = heartbeat, 0xFFFF = end of session: both are a header with no msgs behind it
+    // full count on the field's last byte (0 = heartbeat, 0xFFFF = end of session, neither has msgs behind it)
     logic[15:0] count_now;
     logic header_only;
     assign count_now = {msg_count[7:0], s_axis_tdata};
     assign header_only = (count_now == 16'd0) || (count_now == 16'hFFFF);
 
-    // every sequence number gets applied exactly once: a packet behind expected is a repeat (UDP, or the other of an
-    // A/B pair), only the part past expected is new, and only a packet ahead of expected is a gap
+    // behind = a repeat (UDP can send one twice, and an A/B pair always does). only what's past expected is new
     logic[63:0] packet_end; // seq of the msg after this packet's last one
     logic behind;
     assign packet_end = sequence_num + (header_only ? 64'd0 : {48'd0, count_now});
@@ -66,12 +67,11 @@ module moldudp_deframer
 
     logic[31:0] packet_start_cycle;
 
-    // full msg length on the length field's last byte
+    // full length on the field's last byte
     logic[15:0] len_now;
     assign len_now = {curr_msg_len[7:0], s_axis_tdata};
 
-    // stall on our own pending output (dont emulate bug-04)
-    // a pipeline register: a new byte can come in the same cycle the parser takes the held one, so 1 byte per cycle
+    // a new byte can come in the same cycle the parser takes the held one, so 1 byte per cycle
     assign s_axis_tready = !m_axis_tvalid || m_axis_tready;
 
     always_ff @(posedge clk) begin
@@ -93,10 +93,10 @@ module moldudp_deframer
             frame_error <= 1'b0;
 
             if (m_axis_tready) begin
-                m_axis_tvalid <= 1'b0; // clear when accepted; not unconditionally
+                m_axis_tvalid <= 1'b0; // only once it's taken
             end
 
-            if (s_axis_tvalid && s_axis_tready) begin // FSM advances on handshaked complete transfer
+            if (s_axis_tvalid && s_axis_tready) begin
                 case (state)
                     // header field 1: session 10 bytes
                     READ_SESSION: begin
@@ -121,7 +121,7 @@ module moldudp_deframer
                     // header field 2: sequence num 8 bytes
                     READ_SEQUENCE: begin
                         sequence_num <= {sequence_num[55:0], s_axis_tdata}; 
-                        // drop the top byte (keep low 56 and add new byte to bottom & shift up)
+                        // big endian: shift up, new byte at the bottom
                         if (s_axis_tlast) begin
                             packet_error <= 1'b1;
                             frame_error <= 1'b1;
@@ -169,15 +169,13 @@ module moldudp_deframer
                                 end
                             end
                             else begin
-                                // GAP CHECK HERE!!!
-                                // next packet's seq must equal the prev packet's seq + the msgs that came in
+                                // GAP CHECK: this packet has to start at the next msg we need
                                 if (!first_packet && sequence_num != expected_sequence) begin
                                     gap_detected <= 1'b1;
                                     gap_count <= gap_count + sequence_num[31:0] - expected_sequence[31:0];
                                 end
 
-                                // caught up to this packet's start, PASS_DATA moves it from here 1 msg at a time
-                                // so whatever a cut packet or a bad count claims but never sends still counts as missing
+                                // PASS_DATA moves this 1 msg at a time, so msgs a packet claims but never sends still show up as a gap
                                 expected_sequence <= sequence_num;
 
                                 if (header_only) begin
@@ -190,7 +188,7 @@ module moldudp_deframer
                                         state <= READ_SESSION;
                                     end
                                 end
-                                // says it has msgs but the packet ended at the header: drop it and resync on the next one
+                                // claims msgs but ended at its header
                                 else if (s_axis_tlast) begin
                                     packet_error <= 1'b1;
                                     frame_error <= 1'b1;
@@ -212,8 +210,7 @@ module moldudp_deframer
                         end
                     end
 
-                    // Per msg field (length - 2 bytes BIG ENDIAN)
-                    // this is for every ITCH msg in the given packet
+                    // each msg: length 2 bytes (big endian)
                     READ_LEN: begin
                         curr_msg_len <= {curr_msg_len[7:0], s_axis_tdata};
 
@@ -240,8 +237,7 @@ module moldudp_deframer
                         end
                     end
 
-                    // Per msg field (msg data - curr_msg_len bytes)
-                    // this is basically raw ITCH msg so we'll drive master port to reach parser
+                    // each msg: curr_msg_len bytes of raw ITCH for the parser
                     PASS_DATA: begin
                         if (skip_msgs == 16'd0) begin
                             m_axis_tdata <= s_axis_tdata;
@@ -251,7 +247,7 @@ module moldudp_deframer
                             m_axis_tlast <= (curr_msg_len == 16'd1) || s_axis_tlast;
                         end
 
-                        // if 1 remaining byte, then this is the last one (curr one is being consumed rn)
+                        // last byte of this msg
                         if (curr_msg_len == 16'd1) begin
                             if (skip_msgs != 16'd0) begin
                                 skip_msgs <= skip_msgs - 16'd1;
@@ -259,25 +255,25 @@ module moldudp_deframer
                             else begin
                                 expected_sequence <= expected_sequence + 64'd1;
                             end
-                            if (msg_count == 16'd1) begin // final msg in pckaet
+                            if (msg_count == 16'd1) begin // last msg in the packet
                                 if (!s_axis_tlast) begin
-                                    // bytes after the last msg aren't a header
+                                    // extra bytes after the last msg
                                     packet_error <= 1'b1;
                                     frame_error <= 1'b1;
                                     state <= DROP;
                                 end
                                 else begin
-                                    state <= READ_SESSION; // next packet header
+                                    state <= READ_SESSION;
                                 end
                             end
-                            else begin // not final msg in packet
+                            else begin
                                 if (s_axis_tlast) begin
-                                    packet_error <= 1'b1; // packet ended early so must have msgs missing
+                                    packet_error <= 1'b1; // ended early, so msgs are missing
                                     frame_error <= 1'b1;
                                     state <= READ_SESSION;
                                 end
                                 else begin
-                                    state <= READ_LEN; // next msg length
+                                    state <= READ_LEN;
                                 end
                                 msg_count <= msg_count - 16'd1;
                             end
@@ -317,7 +313,6 @@ module moldudp_deframer
             @(posedge clk) disable iff (!rst_n)
             gap_count >= $past(gap_count)
         ) else $error("gap_count decremented");
-        // byte_count never runs past the field it's counting
         assert property(
             @(posedge clk) disable iff (!rst_n)
             (state != READ_SESSION || byte_count <= 4'd9)
@@ -330,7 +325,6 @@ module moldudp_deframer
             @(posedge clk) disable iff (!rst_n)
             (m_axis_tvalid && !m_axis_tready) |=> $stable(m_axis_tdata)
         ) else $error("AXI error (tdata changed while an offer was pending)");
-        // 1 packet counted per header, and only at the end of the count field
         assert property(
             @(posedge clk) disable iff (!rst_n)
             (packet_count != $past(packet_count)) |-> ((packet_count == $past(packet_count) + 32'd1) && ($past(state) == READ_COUNT))
@@ -339,7 +333,6 @@ module moldudp_deframer
             @(posedge clk) disable iff (!rst_n)
             gap_detected |-> (($past(state) == READ_COUNT) && (gap_count != $past(gap_count)))
         ) else $error("gap pulse without a header or without gap_count moving");
-        // every packet boundary resyncs: whatever state a tlast lands in, the next byte is a new header
         assert property(
             @(posedge clk) disable iff (!rst_n)
             (s_axis_tvalid && s_axis_tready && s_axis_tlast) |=> (state == READ_SESSION)
@@ -348,13 +341,13 @@ module moldudp_deframer
             @(posedge clk) disable iff (!rst_n)
             frame_error |-> packet_error
         ) else $error("framing error without packet_error");
-        // the expected seq only ever moves forward, or old msgs would be let back in
+        // backwards would let old msgs in again
         assert property(
             @(posedge clk) disable iff (!rst_n)
             (!first_packet && !$past(first_packet)) |-> (expected_sequence >= $past(expected_sequence))
         ) else $error("expected seq went backwards");
 
-        // sim only: track the seq of every msg PASS_DATA walks, so the skip logic gets checked independently
+        // counts seq nums on its own, so the skip logic gets checked against something separate
         logic[63:0] sva_msg_seq; // seq of the msg PASS_DATA is on
         logic[63:0] sva_last_passed;
         logic sva_passed_any;
@@ -377,12 +370,10 @@ module moldudp_deframer
                 end
             end
         end
-        // every seq gets applied once: msgs go to the parser in strictly increasing seq
         assert property(
             @(posedge clk) disable iff (!rst_n)
             (sva_passing_end && sva_passed_any) |-> (sva_msg_seq > sva_last_passed)
         ) else $error("passed a msg whose seq was already applied");
-        // and it's exactly the one we're waiting for, so nothing gets skipped silently either
         assert property(
             @(posedge clk) disable iff (!rst_n)
             sva_passing_end |-> (sva_msg_seq == expected_sequence)

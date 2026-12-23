@@ -497,3 +497,12 @@ source fpga/scripts/create_bd.tcl
 - The timing results are from 2026-08-26. Since then the book got WALK, H/h, U and CLEAR, and the deframer got a 64b add and compare in 1 cycle, so 240 MHz isn't proven for this RTL until Vivado runs again.
 - Checked: 17 deliberate breaks, 16 caught the first time. The miss was CLEAR starting partway after a switch, which came from reusing the address registers for bug-29. It has its own SVA and test now.
 - Real day again with everything on, and the harness checks `book_ok` after every packet too: VALX matches all day at 1 and at 50 msgs per packet. AAPL still stops at its known collision.
+
+### log-81: Settings change all at once (2026-12-23)
+- Why not just pack the settings into 1 write: they're 145 bits and the bus is 32. 2 AXI-Lite ports don't fix it either, since the writes still land on different cycles. The copy has to happen inside the chip, where everything shares 1 clock.
+- trade_signal checks the price and copies the order out on the same edge, so a commit landing on that exact cycle still sends the whole old order.
+- The side moved out of REG_CONTROL into its own REG_SIDE. Arming has to be instant and the side has to wait for the commit, so they can't share a write.
+- Settings read back what's in use, not what's waiting, so reading them back is a real check.
+- The commit always disarms for now. Staying armed through one can come later, once a risk gate can catch a typo.
+- run.py has to be the new one with this build: the old one never commits, so nothing it writes gets used.
+- 11 deliberate breaks on the new logic. 1 got through at first (the side read back the staged value) and TEST4 checks every setting for that now.

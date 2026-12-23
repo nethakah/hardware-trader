@@ -1,7 +1,13 @@
 # Hardware Trader (Nasdaq)
-An FPGA trading pipeline for Nasdaq TotalView-ITCH 5.0 on a Xilinx ZCU104. Market data goes in, the order book gets rebuilt in hardware, and a preloaded order fires when the book hits the thresholds software set. Software only sets those thresholds and reads counters over AXI-Lite. Every trading decision happens in the fabric.
+An open source Nasdaq trading system on an FPGA (Xilinx ZCU104). Market data goes in, the order book gets rebuilt in hardware, and a preloaded order fires when the book hits the thresholds software set. Every trading decision happens in the fabric.
 
-It decides in 8 cycles when the message is a new order (9 for an execute, cancel or delete, 12 for a replace), from its last byte reaching the core clock to the order firing. At 240 MHz, 8 cycles is 33.3 ns. The last Vivado build was in August and the RTL has grown since, so 240 MHz needs a new run. The end goal is a trading system that's formally verified, not just simulated.
+The goal is 1 trading core with 2 ways to use it:
+- **Direct:** wire to wire over 10G Ethernet, ITCH 5.0 in and OUCH out. Built so a trading firm can wire it into its own Nasdaq connection.
+- **Broker:** trade Nasdaq stocks through a broker's API. For anyone with a ZCU104, a brokerage account and no way to connect to the exchange.
+
+Neither mode is done yet. What works today is the core, from raw ITCH packets to the order firing, tested on a full real Nasdaq day. The checklist under Scope has the rest.
+
+It decides in 8 cycles when the message is a new order (9 for an execute, cancel or delete, 12 for a replace), from its last byte reaching the core clock to the order firing. At 240 MHz, 8 cycles is 33.3 ns. The last Vivado build was in August and the RTL has grown since, so 240 MHz needs a new run.
 
 ## How it works
 ![datapath](docs/datapath.png)
@@ -23,6 +29,7 @@ Anything uncertain counts as a no:
 - The book isn't whole. Either it wasn't there for the day's open (System Event 'S'), so it's missing orders, or it lost one since (an unknown order, a full bucket, or a price the ladder can't hold).
 - The bid is at or above the ask, which means the book is wrong.
 - Software switched to another stock. That wipes the book and disarms, since the trigger price was for the old one.
+- Software just changed the settings. New ones wait until a commit puts them all in use at once, and the commit disarms so they can be checked first.
 - It already fired. Every fire disarms until software re-arms, until there's a real risk gate.
 
 ## FSMs
@@ -69,6 +76,7 @@ Applies each message to the book (add, execute, delete, replace) and finds the n
 - Every bug fix starts with a test that fails on the old RTL, and then I break the fix on purpose to make sure the test catches it.
 
 ## Scope
+Done:
 - [x] MoldUDP64 deframer with sequence gap detection
 - [x] ITCH 5.0 parser, all 23 message types (7 change the book, H/h gate trading, the rest get skipped)
 - [x] Three-level order book in LUTRAM
@@ -84,16 +92,33 @@ Applies each message to the book (add, execute, delete, replace) and finds the n
 - [x] Deframer and parser hardening (drop old or duplicate packets, full rate, resync on every msg boundary)
 - [x] Latency measured from the message that fired, and the book wipes itself on reset or a symbol switch
 - [x] Only trades on a book that's been there since the open
+- [x] Settings that change all at once, so it can't fire on half of a new order
+
+Core:
 - [ ] New Vivado build of the current RTL (the last one is from August)
 - [ ] Formal proofs of the SVAs (SymbiYosys or JasperGold)
-- [ ] L3 into URAM and a bigger ladder (a real day peaks at 37,068 orders and 4,227 levels a side in one symbol)
 - [ ] Half-penny prices (an SEC rule for Nov 2027). For now one just stops the book from trading
-- [ ] Multi-symbol: the busiest 100 symbols, top 25 levels each on chip, the rest in DRAM
-- [ ] ASIC flow with Genus/Innovus to find PPA in SRAM instead of LUTRAM
-- [ ] Scatter-gather DMA for a real throughput number
-- [ ] Order entry: OUCH encoder and order tracker, behind a risk gate
-- [ ] Network block design: 10G Ethernet in (UDP market data) and out (OUCH over TCP), same core as the DMA replay rig
+
+Orders:
+- [ ] Risk gate every order has to pass (size, price, orders per second, kill switch)
+- [ ] OUCH encoder and order tracker
+
+Broker mode:
+- [ ] broker.sv: takes the best bid and ask from software and skips straight to trade_signal, with its own stale quote and halt checks
+- [ ] Software that connects it to a broker's API, paper trading first
+
+Direct mode:
+- [ ] 10G Ethernet: ITCH over UDP in, OUCH over TCP out (SoupBinTCP login and heartbeats), same core as the DMA replay rig
+- [ ] Feed recovery: use both the A and B feeds, ask for lost messages again, and rebuild the book mid-day from a snapshot (GLIMPSE)
+- [ ] Board parts in their own wrapper, so the core can move to another card
 - [ ] Exchange simulator on a PC (tcpreplay for the ITCH day, an OUCH matching engine for acks and fills) so the whole loop runs over a real cable
+- [ ] Wire-to-wire latency, measured on that cable
+
+Scale:
+- [ ] L3 into URAM and a bigger ladder (a real day peaks at 37,068 orders and 4,227 levels a side in one symbol)
+- [ ] Multi-symbol: the busiest 100 symbols, top 25 levels each on chip, the rest in DRAM
+- [ ] Scatter-gather DMA for a real throughput number
+- [ ] ASIC flow with Genus/Innovus to find PPA in SRAM instead of LUTRAM
 
 ## Running it
 Needs Verilator 5 and Vivado 2024.1. Every testbench has its build command at the top, e.g. end to end:

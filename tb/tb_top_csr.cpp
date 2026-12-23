@@ -20,6 +20,8 @@ static constexpr uint32_t REG_ORDER_SHARES = 0x08;
 static constexpr uint32_t REG_SPREAD_MAX = 0x0C;
 static constexpr uint32_t REG_SIZE_MIN = 0x10;
 static constexpr uint32_t REG_STOCK_LOCATE = 0x14;
+static constexpr uint32_t REG_SIDE = 0x18;
+static constexpr uint32_t REG_COMMIT = 0x1C;
 static constexpr uint32_t REG_BEST_BID_PRICE = 0x20;
 static constexpr uint32_t REG_BEST_BID_SHARES = 0x24;
 static constexpr uint32_t REG_BEST_ASK_PRICE = 0x28;
@@ -221,37 +223,52 @@ static void test_reset_safe(){
     delete dut;
 }
 
-// make sure write lands on corresponding cfg_* port
+// writes wait in the shadow regs, and a commit moves all of them to their cfg_* port at once
 static void test_write_drives_cfg(){
-    std::printf("TEST2: writes should drive cfg_* outputs\n");
+    std::printf("TEST2: settings only reach cfg_* on a commit, all together\n");
     Vtop_csr *dut = fresh_dut();
 
     axi_write(dut, REG_TRIGGER_PRICE, 1230500);
-    check(dut->cfg_trigger_price, 1230500, "cfg_trigger_price");
     axi_write(dut, REG_ORDER_SHARES, 100);
-    check(dut->cfg_order_shares, 100, "cfg_order_shares");
     axi_write(dut, REG_STOCK_LOCATE, 0x98761234);
-    check(dut->cfg_stock_locate, 0x1234, "cfg_stock_locate cut to 16b");
     axi_write(dut, REG_SPREAD_MAX, 1000);
-    check(dut->cfg_spread_max, 1000, "cfg_spread_max");
     axi_write(dut, REG_SIZE_MIN, 50);
+    axi_write(dut, REG_SIDE, 1);
+    axi_write(dut, REG_COMMIT, 0); // bit 0 is low, so not a commit
+    check(dut->cfg_trigger_price, 0, "cfg_trigger_price waits");
+    check(dut->cfg_order_shares, 0, "cfg_order_shares waits");
+    check(dut->cfg_stock_locate, 0, "cfg_stock_locate waits");
+    check(dut->cfg_spread_max, 0, "cfg_spread_max waits");
+    check(dut->cfg_size_min, 0, "cfg_size_min waits");
+    check(dut->cfg_side, 0, "cfg_side waits");
+    axi_write(dut, REG_COMMIT, 1);
+    check(dut->cfg_trigger_price, 1230500, "cfg_trigger_price");
+    check(dut->cfg_order_shares, 100, "cfg_order_shares");
+    check(dut->cfg_stock_locate, 0x1234, "cfg_stock_locate cut to 16b");
+    check(dut->cfg_spread_max, 1000, "cfg_spread_max");
     check(dut->cfg_size_min, 50, "cfg_size_min");
+    check(dut->cfg_side, 1, "cfg_side");
 
     //
     dut->final();
     delete dut;
 }
 
-// check ctrl's 2 flags work - bit 0 is armed and bit 1 is the side
+// bit 0 of control arms right away, but the side is a setting so it needs a commit like the rest
 static void test_ctrl_bits(){
-    std::printf("TEST3: ctrl register flags are packed together properly\n");
+    std::printf("TEST3: arming is instant, the side waits for a commit\n");
     Vtop_csr *dut = fresh_dut();
 
-    axi_write(dut, REG_CONTROL, 0x1);
-    check(dut->cfg_side, 0, "sell");
-    check(dut->cfg_armed, 1, "armed");
     axi_write(dut, REG_CONTROL, 0x3);
+    check(dut->cfg_armed, 1, "armed");
+    check(dut->cfg_side, 0, "control can't set the side");
+    axi_write(dut, REG_SIDE, 1);
+    check(dut->cfg_side, 0, "still sell");
+    check(dut->cfg_armed, 1, "still armed");
+    axi_write(dut, REG_COMMIT, 1);
     check(dut->cfg_side, 1, "buy");
+    check(dut->cfg_armed, 0, "a commit disarms");
+    axi_write(dut, REG_CONTROL, 0x1);
     check(dut->cfg_armed, 1, "armed");
     axi_write(dut, REG_CONTROL, 0x0);
     check(dut->cfg_armed, 0, "unarmed");
@@ -262,14 +279,27 @@ static void test_ctrl_bits(){
 }
 
 static void test_readback(){
-    std::printf("TEST4: cfg regs read back fine\n");
+    std::printf("TEST4: cfg regs read back what's in use\n");
     Vtop_csr *dut = fresh_dut();
 
     axi_write(dut, REG_TRIGGER_PRICE, 1230500);
-    check(axi_read(dut, REG_TRIGGER_PRICE), 1230500, "read back trigger_price");
     axi_write(dut, REG_ORDER_SHARES, 100);
+    axi_write(dut, REG_SIDE, 1);
+    axi_write(dut, REG_SPREAD_MAX, 1000);
+    axi_write(dut, REG_SIZE_MIN, 50);
+    axi_write(dut, REG_STOCK_LOCATE, 7);
+    // software checks these before arming, so they can't show a setting that isn't in use yet
+    for (uint32_t reg : {REG_TRIGGER_PRICE, REG_ORDER_SHARES, REG_SPREAD_MAX, REG_SIZE_MIN, REG_STOCK_LOCATE, REG_SIDE}){
+        check(axi_read(dut, reg), 0, "not in use until the commit");
+    }
+    axi_write(dut, REG_COMMIT, 1);
+    check(axi_read(dut, REG_TRIGGER_PRICE), 1230500, "read back trigger_price");
     check(axi_read(dut, REG_ORDER_SHARES), 100, "read back of order_shares");
-    axi_write(dut, REG_CONTROL, 0x3);
+    check(axi_read(dut, REG_SPREAD_MAX), 1000, "read back spread_max");
+    check(axi_read(dut, REG_SIZE_MIN), 50, "read back size_min");
+    check(axi_read(dut, REG_STOCK_LOCATE), 7, "read back stock_locate");
+    check(axi_read(dut, REG_SIDE), 1, "read back side");
+    axi_write(dut, REG_CONTROL, 0x1);
     check(axi_read(dut, REG_CONTROL), 0x3, "read back control flags");
 
     //
@@ -351,6 +381,7 @@ static void test_unmapped_addr(){
     check(dut->s_axi_rresp, 0, "unmapped read still has OKAY");
     axi_write(dut, REG_TRIGGER_PRICE, 789);
     axi_write(dut, 0xFC, 0x12345678);
+    axi_write(dut, REG_COMMIT, 1);
     check(dut->cfg_trigger_price, 789, "unmapped write didn't corrupt things");
 
     //
@@ -376,9 +407,9 @@ static void test_write_split_channels(){
     check(dut->s_axi_awready, 0, "refuse 2nd addr while holding one");
     for (int i = 0; i < 5; i++){
         tick(dut);
+        check(dut->s_axi_bvalid, 0, "no response with only the address");
     }
 
-    check(dut->cfg_trigger_price, 0, "no commit if we only have address");
 
     dut->s_axi_wdata = 123456;
     dut->s_axi_wstrb = 0xF; // write all bytes
@@ -391,8 +422,9 @@ static void test_write_split_channels(){
         tick(dut);
     }
 
-    check(dut->cfg_trigger_price, 123456, "commit once both data and addr arrived");
     dut->s_axi_bready = 0;
+    axi_write(dut, REG_COMMIT, 1);
+    check(dut->cfg_trigger_price, 123456, "the write goes through once both data and addr arrived");
 
     //
     dut->final();
@@ -404,7 +436,9 @@ static void test_gap_trips_kill_switch(){
     std::printf("TEST9: a sequence gap disarms until software re-arms\n");
     Vtop_csr *dut = fresh_dut();
 
-    axi_write(dut, REG_CONTROL, 0x3); // armed, buy
+    axi_write(dut, REG_SIDE, 1); // buy
+    axi_write(dut, REG_COMMIT, 1);
+    axi_write(dut, REG_CONTROL, 0x1); // armed
     check(dut->cfg_armed, 1, "armed");
 
     dut->gap_detected = 1; // 1 cycle pulse like the deframer
@@ -415,7 +449,7 @@ static void test_gap_trips_kill_switch(){
     check(dut->cfg_side, 1, "side untouched");
     check(axi_read(dut, REG_CONTROL), 0x6, "[2] says a gap did it, [1] side kept");
 
-    axi_write(dut, REG_CONTROL, 0x3);
+    axi_write(dut, REG_CONTROL, 0x1);
     check(dut->cfg_armed, 1, "software re-armed");
     check(axi_read(dut, REG_CONTROL), 0x3, "re-arming clears the gap bit");
 
@@ -423,7 +457,7 @@ static void test_gap_trips_kill_switch(){
     axi_write(dut, REG_CONTROL, 0x0);
     dut->s_axi_awaddr = REG_CONTROL;
     dut->s_axi_awvalid = 1;
-    dut->s_axi_wdata = 0x3;
+    dut->s_axi_wdata = 0x1;
     dut->s_axi_wstrb = 0xF;
     dut->s_axi_wvalid = 1;
     dut->s_axi_bready = 1;
@@ -447,7 +481,9 @@ static void test_fire_disarms(){
     std::printf("TEST10: a fire disarms until software re-arms\n");
     Vtop_csr *dut = fresh_dut();
 
-    axi_write(dut, REG_CONTROL, 0x3); // armed, buy
+    axi_write(dut, REG_SIDE, 1); // buy
+    axi_write(dut, REG_COMMIT, 1);
+    axi_write(dut, REG_CONTROL, 0x1); // armed
     dut->order_fire = 1; // 1 cycle pulse like trade_signal
     tick(dut);
     dut->order_fire = 0;
@@ -455,7 +491,7 @@ static void test_fire_disarms(){
     check(dut->cfg_side, 1, "side untouched");
     check(axi_read(dut, REG_CONTROL), 0xA, "[3] says a fire did it, [1] side kept");
 
-    axi_write(dut, REG_CONTROL, 0x3);
+    axi_write(dut, REG_CONTROL, 0x1);
     check(dut->cfg_armed, 1, "software re-armed");
     check(axi_read(dut, REG_CONTROL), 0x3, "re-arming clears the fire bit");
 
@@ -466,14 +502,14 @@ static void test_fire_disarms(){
     dut->gap_detected = 0;
     dut->order_fire = 0;
     check(axi_read(dut, REG_CONTROL), 0xE, "both bits set");
-    axi_write(dut, REG_CONTROL, 0x3);
+    axi_write(dut, REG_CONTROL, 0x1);
     check(axi_read(dut, REG_CONTROL), 0x3, "both cleared by 1 re-arm");
 
     // a fire in the EXACT cycle a re-arm commits still disarms
     axi_write(dut, REG_CONTROL, 0x0);
     dut->s_axi_awaddr = REG_CONTROL;
     dut->s_axi_awvalid = 1;
-    dut->s_axi_wdata = 0x3;
+    dut->s_axi_wdata = 0x1;
     dut->s_axi_wstrb = 0xF;
     dut->s_axi_wvalid = 1;
     dut->s_axi_bready = 1;
@@ -495,13 +531,15 @@ static void test_frame_error_disarms(){
     std::printf("TEST11: a framing error disarms until software re-arms, and the new counters read back\n");
     Vtop_csr *dut = fresh_dut();
 
-    axi_write(dut, REG_CONTROL, 0x3);
+    axi_write(dut, REG_SIDE, 1); // buy
+    axi_write(dut, REG_COMMIT, 1);
+    axi_write(dut, REG_CONTROL, 0x1);
     dut->frame_error = 1;
     tick(dut);
     dut->frame_error = 0;
     check(dut->cfg_armed, 0, "disarmed");
     check(axi_read(dut, REG_CONTROL), 0x12, "[4] says bad framing did it, [1] side kept");
-    axi_write(dut, REG_CONTROL, 0x3);
+    axi_write(dut, REG_CONTROL, 0x1);
     check(axi_read(dut, REG_CONTROL), 0x3, "re-arming clears it");
 
     dut->dup_count = 17;
@@ -534,8 +572,8 @@ static void test_write_data_first(){
 
     for (int i = 0; i < 5; i++){
         tick(dut);
+        check(dut->s_axi_bvalid, 0, "no response with only the data");
     }
-    check(dut->cfg_trigger_price, 0, "no committing if we only have data");
 
     dut->s_axi_awaddr = REG_TRIGGER_PRICE;
     dut->s_axi_awvalid = 1;
@@ -546,9 +584,10 @@ static void test_write_data_first(){
     for (int i = 0; i < 5; i++){
         tick(dut);
     }
-    check(dut->cfg_trigger_price, 654321, "commit when addr catches up too");
-
     dut->s_axi_bready = 0;
+    axi_write(dut, REG_COMMIT, 1);
+    check(dut->cfg_trigger_price, 654321, "the write goes through when addr catches up too");
+
     dut->final();
     delete dut;
 }
@@ -559,14 +598,16 @@ static void test_symbol_change_disarms(){
     Vtop_csr *dut = fresh_dut();
 
     axi_write(dut, REG_STOCK_LOCATE, 1);
-    axi_write(dut, REG_CONTROL, 0x3);
+    axi_write(dut, REG_COMMIT, 1);
+    axi_write(dut, REG_CONTROL, 0x1);
     check(dut->cfg_armed, 1, "armed");
-    axi_write(dut, REG_STOCK_LOCATE, 1);
-    check(dut->cfg_armed, 1, "writing the same symbol changes nothing");
     axi_write(dut, REG_STOCK_LOCATE, 2);
+    check(dut->cfg_armed, 1, "still armed, the switch hasn't happened yet");
+    check(dut->cfg_stock_locate, 1, "still on the old symbol");
+    axi_write(dut, REG_COMMIT, 1);
     check(dut->cfg_armed, 0, "a new symbol disarms");
     check(dut->cfg_stock_locate, 2, "and the switch went through");
-    axi_write(dut, REG_CONTROL, 0x3);
+    axi_write(dut, REG_CONTROL, 0x1);
     check(dut->cfg_armed, 1, "software can re-arm");
 
     dut->final();

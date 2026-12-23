@@ -1,6 +1,7 @@
 /* verilator lint_off UNUSEDSIGNAL */
 /* verilator lint_off UNUSEDPARAM */
 
+// the registers software reads and writes over AXI-Lite: settings, the arm bit (kill switch) and status
 module top_csr #(
     parameter int ADDR_WIDTH = 8 
     // AXI-lite is byte addressed so 8 bits covers 64 regs
@@ -15,7 +16,7 @@ module top_csr #(
 
     // W - Write data channel
     input logic[31:0] s_axi_wdata,
-    input logic[3:0] s_axi_wstrb, // 1 bit per byte of the 32b wdata - byte enable (write the byte if bit=1)
+    input logic[3:0] s_axi_wstrb, // byte enables, not used (every write is the whole 32b)
     input logic s_axi_wvalid,
     output logic s_axi_wready,
 
@@ -35,7 +36,7 @@ module top_csr #(
     output logic s_axi_rvalid,
     input logic s_axi_rready,
 
-    // Cfg output to trade_signal and order_book
+    // Settings in use, to trade_signal and order_book
     output logic cfg_armed,
     output logic cfg_side,
     output logic[31:0] cfg_trigger_price,
@@ -74,12 +75,14 @@ module top_csr #(
 );
 
     // register map
-    localparam logic[5:0] REG_CONTROL = 6'h00; // RW; ([0]=armed) ([1]=side(1=buy)) ([2]=R; disarmed by a sequence gap)
+    localparam logic[5:0] REG_CONTROL = 6'h00; // RW; [0]=armed, the rest are R: [1]=side in use (1=buy), disarmed by [2]=a gap [3]=a fire [4]=broken framing
     localparam logic[5:0] REG_TRIGGER_PRICE = 6'h01; // RW; fire when market hits this
     localparam logic[5:0] REG_ORDER_SHARES = 6'h02; // RW; size of preloaded order
     localparam logic[5:0] REG_SPREAD_MAX = 6'h03; // RW; max spread
     localparam logic[5:0] REG_SIZE_MIN = 6'h04; // RW; require this much resting size
     localparam logic[5:0] REG_STOCK_LOCATE = 6'h05; // RW; what symbol
+    localparam logic[5:0] REG_SIDE = 6'h06; // RW; [0]=1 is buy
+    localparam logic[5:0] REG_COMMIT = 6'h07; // W; [0]=1 puts every setting above in use at once, and disarms
     localparam logic[5:0] REG_BEST_BID_PRICE = 6'h08; // R;
     localparam logic[5:0] REG_BEST_BID_SHARES = 6'h09; // R;
     localparam logic[5:0] REG_BEST_ASK_PRICE = 6'h0A; // R;
@@ -95,21 +98,18 @@ module top_csr #(
     localparam logic[5:0] REG_LATENCY_MIN = 6'h14; // R; cycles, best latency we got
     localparam logic[5:0] REG_LATENCY_MAX = 6'h15; // R; cycles, worst latency we got
     localparam logic[5:0] REG_PACKET_LATENCY = 6'h16; // R; cycles, packet from start to fire
-    localparam logic[5:0] REG_SYMBOL_STATE = 6'h17; // R; [7:0]=last H state ('T'/'H'/'P'/'Q', 0 = no H yet) [8]=Nasdaq op halt [9]=allowed to trade
-    // REG_CONTROL [3]=R; disarmed by a fire
-    // REG_CONTROL [4]=R; disarmed by a packet or msg whose framing broke
+    localparam logic[5:0] REG_SYMBOL_STATE = 6'h17; // R; [7:0]=last H state ('T'/'H'/'P'/'Q', 0 = no H yet) [8]=Nasdaq op halt [9]=allowed to trade [10]=book ok [11]=book clearing [12]=saw the open
     localparam logic[5:0] REG_DUP_COUNT = 6'h18; // R; packets dropped as repeats
     localparam logic[5:0] REG_MSG_ERROR_COUNT = 6'h19; // R; msgs dropped because their type or length didn't match
-    // REG_SYMBOL_STATE [10]=book ok (saw the open and hasn't lost an order since) [11]=book clearing [12]=saw the open
-    localparam logic[1:0] RESP_OKAY = 2'b00; // response code (tell master whether it worked)
+    localparam logic[1:0] RESP_OKAY = 2'b00;
 
     logic[5:0] write_index;
     logic[5:0] read_index;
     assign write_index = s_axi_awaddr[7:2]; // drop byte-select bits
-    assign read_index = s_axi_araddr[7:2]; // drop byte-select bits
+    assign read_index = s_axi_araddr[7:2];
 
     /*
-    write path - remember A/AW are independent (master can send addr whenever relative to data)
+    write path - address and data come in either order, so hold each one until both are here
     */
 
     logic aw_held;
@@ -117,22 +117,27 @@ module top_csr #(
     logic[5:0] aw_index;
     logic[31:0] w_data;
 
-    // accept when we arent holding one
     assign s_axi_awready = !aw_held;
     assign s_axi_wready = !w_held;
-    // both = good to go so commit
     logic write_commit;
     assign write_commit = aw_held && w_held;
 
-    // HI = the kill switch got tripped by a sequence gap (not by software), stays until software re-arms
+    // settings take several writes, so they wait here until REG_COMMIT copies them all to cfg_* on 1 edge
+    // (otherwise it could fire with the new size at the old price)
+    logic shadow_side;
+    logic[31:0] shadow_trigger_price;
+    logic[31:0] shadow_order_shares;
+    logic[31:0] shadow_spread_max;
+    logic[31:0] shadow_size_min;
+    logic[15:0] shadow_stock_locate;
+
+    // why we got disarmed. software re-arming clears all 3
     logic gap_tripped;
 
-    // HI = the last disarm came from a fire. one-shot until there's a risk gate: without fills coming back from the
-    // exchange we can't tell new liquidity from liquidity we already went after, so the same order never goes out twice
+    // 1 fire per arm until there's a risk gate: with no fills coming back, we can't tell new shares from ones we already went after
     logic fire_tripped;
 
-    // HI = disarmed by broken framing. a cut packet's lost msgs only show as a gap once another packet comes,
-    // and a msg the parser threw out never does
+    // msgs lost to broken framing may never show up as a gap
     logic frame_tripped;
 
     always_ff @(posedge clk) begin
@@ -150,6 +155,12 @@ module top_csr #(
             cfg_spread_max <= '0;
             cfg_size_min <= '0;
             cfg_stock_locate <= '0;
+            shadow_side <= '0;
+            shadow_trigger_price <= '0;
+            shadow_order_shares <= '0;
+            shadow_spread_max <= '0;
+            shadow_size_min <= '0;
+            shadow_stock_locate <= '0;
             gap_tripped <= '0;
             fire_tripped <= '0;
             frame_tripped <= '0;
@@ -167,30 +178,39 @@ module top_csr #(
                 case (aw_index)
                     REG_CONTROL: begin
                         cfg_armed <= w_data[0];
-                        cfg_side <= w_data[1];
                         if (w_data[0]) begin
-                            gap_tripped <= '0; // re-arming = software saying the book is good to trade on again
+                            gap_tripped <= '0; // software says the book is good again
                             fire_tripped <= '0;
                             frame_tripped <= '0;
                         end
                     end
                     REG_TRIGGER_PRICE: begin
-                        cfg_trigger_price <= w_data;
+                        shadow_trigger_price <= w_data;
                     end
                     REG_ORDER_SHARES: begin
-                        cfg_order_shares <= w_data;
+                        shadow_order_shares <= w_data;
                     end
                     REG_SPREAD_MAX: begin
-                        cfg_spread_max <= w_data;
+                        shadow_spread_max <= w_data;
                     end
                     REG_SIZE_MIN: begin
-                        cfg_size_min <= w_data;
+                        shadow_size_min <= w_data;
                     end
                     REG_STOCK_LOCATE: begin
-                        cfg_stock_locate <= w_data[15:0];
-                        // the trigger price was picked for the old symbol, so it can't stay live on the new one
-                        if (w_data[15:0] != cfg_stock_locate) begin
-                            cfg_armed <= '0;
+                        shadow_stock_locate <= w_data[15:0];
+                    end
+                    REG_SIDE: begin
+                        shadow_side <= w_data[0];
+                    end
+                    REG_COMMIT: begin
+                        if (w_data[0]) begin
+                            cfg_side <= shadow_side;
+                            cfg_trigger_price <= shadow_trigger_price;
+                            cfg_order_shares <= shadow_order_shares;
+                            cfg_spread_max <= shadow_spread_max;
+                            cfg_size_min <= shadow_size_min;
+                            cfg_stock_locate <= shadow_stock_locate;
+                            cfg_armed <= '0; // software reads them back, then arms
                         end
                     end
                     default: ;
@@ -200,14 +220,11 @@ module top_csr #(
                 w_held <= '0;
                 s_axi_bvalid <= 1'b1;
             end
-            if (s_axi_bvalid && s_axi_bready) begin // response accepted
+            if (s_axi_bvalid && s_axi_bready) begin
                 s_axi_bvalid <= '0;
             end
 
-            // a sequence gap trips the kill switch
-            // the lost msgs could've been anything for our symbol (an H 'H', a cancel of the top order, ...),
-            // so the book can't be trusted until software looks at it and re-arms
-            // a gap in the same cycle as a re-arm still wins
+            // after the write, so these win over a re-arm in the same cycle
             if (gap_detected) begin
                 cfg_armed <= '0;
                 gap_tripped <= 1'b1;
@@ -216,7 +233,6 @@ module top_csr #(
                 cfg_armed <= '0;
                 frame_tripped <= 1'b1;
             end
-            // after the write commit so a fire in the same cycle as a re-arm still wins
             if (order_fire) begin
                 cfg_armed <= '0;
                 fire_tripped <= 1'b1;
@@ -226,11 +242,11 @@ module top_csr #(
     assign s_axi_bresp = RESP_OKAY;
 
     /*
-    read path - AR arrives, look up val, drive R
+    read path
     */
 
     logic[5:0] ar_index;
-    assign s_axi_arready = !s_axi_rvalid; // accept read addr when not holding a resp
+    assign s_axi_arready = !s_axi_rvalid;
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
@@ -259,6 +275,9 @@ module top_csr #(
                     end
                     REG_STOCK_LOCATE: begin
                         s_axi_rdata <= {16'd0, cfg_stock_locate};
+                    end
+                    REG_SIDE: begin
+                        s_axi_rdata <= {31'd0, cfg_side};
                     end
                     REG_BEST_BID_PRICE: begin
                         s_axi_rdata <= best_bid_price;
@@ -320,7 +339,7 @@ module top_csr #(
                 endcase
                 s_axi_rvalid <= 1'b1;
             end
-            if (s_axi_rvalid && s_axi_rready) begin // data accepted
+            if (s_axi_rvalid && s_axi_rready) begin
                 s_axi_rvalid <= '0;
             end
         end
@@ -360,20 +379,15 @@ module top_csr #(
         @(posedge clk) disable iff (!rst_n)
         !$stable(cfg_stock_locate) |-> !cfg_armed
     ) else $error("still armed after a symbol change");
-    // config only changes when software writes it (armed can also drop on a gap or a fire)
     assert property(
         @(posedge clk) disable iff (!rst_n)
         $rose(cfg_armed) |-> $past(write_commit && aw_index == REG_CONTROL && w_data[0])
     ) else $error("armed by something other than a control write");
     assert property(
         @(posedge clk) disable iff (!rst_n)
-        ($stable(cfg_trigger_price) || $past(write_commit && aw_index == REG_TRIGGER_PRICE))
-        && ($stable(cfg_order_shares) || $past(write_commit && aw_index == REG_ORDER_SHARES))
-        && ($stable(cfg_spread_max) || $past(write_commit && aw_index == REG_SPREAD_MAX))
-        && ($stable(cfg_size_min) || $past(write_commit && aw_index == REG_SIZE_MIN))
-        && ($stable(cfg_stock_locate) || $past(write_commit && aw_index == REG_STOCK_LOCATE))
-        && ($stable(cfg_side) || $past(write_commit && aw_index == REG_CONTROL))
-    ) else $error("a cfg register changed without a write to it");
+        !$stable({cfg_side, cfg_trigger_price, cfg_order_shares, cfg_spread_max, cfg_size_min, cfg_stock_locate})
+        |-> $past(write_commit && aw_index == REG_COMMIT && w_data[0]) && !cfg_armed
+    ) else $error("a setting changed without a commit, or stayed armed through one");
     assert property(
         @(posedge clk) disable iff (!rst_n)
         $rose(s_axi_bvalid) |-> $past(write_commit)

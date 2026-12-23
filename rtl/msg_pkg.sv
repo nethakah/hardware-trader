@@ -1,6 +1,7 @@
 /* verilator lint_off UNUSEDSIGNAL */
 /* verilator lint_off UNUSEDPARAM */
 
+// what every module shares: the parsed msg, msg lengths, the book's entries, and the hash and ladder math
 package msg_pkg;
 
     typedef enum logic[3:0]{
@@ -12,48 +13,45 @@ package msg_pkg;
         MSG_RPL = 4'd5, // order replace (U): old order out, new ref in on the SAME side (loses its place in line)
         MSG_ACT = 4'd6, // stock trading action (H): symbol is trading / halted / paused / quotation only
         MSG_OPH = 4'd7, // operational halt (h): 1 market center (Nasdaq, BX or PSX) halted or resumed the symbol
-        MSG_SYS = 4'd8 // system event (S): for the whole market (locate 0), its code is @11 so it lands in order_ref_num[63:56]
+        MSG_SYS = 4'd8 // system event (S): whole market (locate 0). its code @11 lands in order_ref_num[63:56]
     } msgtype_enum;
 
     typedef struct packed{
-    // declaration order is the bit order for ALL message types (wont match wire format from NASDAQ)
-    // commented is wire format @byte location, actual parser handed down format is the order of the fields
-        // newer fields go at the top on purpose so every older field keeps its bit position (tb word indices don't move)
-        // when the msg's bytes got to the core: for measuring latency from the msg that fired, not the newest byte
+    // @N is the byte it comes from on the wire, but the order here is ours
+    // rsvd fields pad to 32b for the C++ testbench, and new fields go on top so the old ones don't move
         logic[31:0] packet_cycle; // core cycle the first byte of this msg's packet arrived
         logic[31:0] ingress_cycle; // core cycle this msg's last byte arrived
 
-        logic[7:0] rsvd3; // reserved for C++ padding
+        logic[7:0] rsvd3;
         logic[7:0] trading_state; // @19 'T' trading / 'H' halted / 'P' paused / 'Q' quotation only ('H')
         logic[7:0] market_code; // @19 'Q' Nasdaq / 'B' BX / 'X' PSX ('h')
         logic[7:0] op_halt_action; // @20 'H' halted / 'T' resumed ('h')
 
         logic[63:0] new_order_ref_num; // @19 new ref the order goes by after a replace ('U')
 
-        logic[26:0] rsvd0; // reserved for C++ padding
+        logic[26:0] rsvd0;
         logic is_buy; // @19 1='B'=Buy, 0='S'=Sell
-        msgtype_enum msg_type; // @0 add/execute/delete
+        msgtype_enum msg_type; // @0
         
-        logic[15:0] rsvd1; // reserved for C++ padding
+        logic[15:0] rsvd1;
         logic[15:0] stock_locate; // @1 book array index
         
-        logic[15:0] rsvd2; // reserved for C++ padding
+        logic[15:0] rsvd2;
         logic[47:0] timestamp; // @5 ns since 12am
         
-        logic[63:0] order_ref_num; // @11 book key ('U': the ORIGINAL order being replaced) ('H'/'h': the stock symbol, unused) ('S': event code in the top byte)
+        logic[63:0] order_ref_num; // @11 ('U': the OLD order, 'H'/'h': the symbol, 'S': event code in the top byte)
         logic[31:0] shares; // @20 shares to add ('A') / executed shares ('E') / cancelled shares ('X') / new total ('U' @27)
         logic[63:0] stock; // @24 8-char ASCII symbol ('A')
         logic[31:0] price; // @32 raw fixed-point (4 decimals implied) ('U': new price @31)
-        logic[63:0] match_num; // @23 match number ('E') (day unique to identify this specific execution)
+        logic[63:0] match_num; // @23 ('E')
     } msg_t; // 544b with padding (so every field starts on a 32-bit boundary)
 
-    function automatic logic[5:0] msg_length( // bytes
+    function automatic logic[5:0] msg_length(
         input logic[7:0] type_byte
     ); 
         case (type_byte)
-            // offset of last field + len of last field (ITCH 5.0 spec section 1)
-            // need EVERY type here, even the ones we don't decode, or we can't skip them and lose framing
-            // 6b is enough since the longest message is 50B ('I') and 6b holds up to 63
+            // bytes per type, from ITCH 5.0 spec section 1
+            // needs EVERY type, even the ones we skip, or we lose our place. the longest is 50B ('I'), so 6b is enough
 
             // system / admin (skipped, except S, H and h which gate trading)
             "S": msg_length = 6'd12; // system event (used: the day's open)
@@ -93,15 +91,15 @@ package msg_pkg;
     ); 
         case (type_byte)
             "A": decode_type = MSG_ADD;
-            "F": decode_type = MSG_ADD; // same bytes as A through @35, the MPID @36 just gets skipped
+            "F": decode_type = MSG_ADD; // an A plus an MPID, which we skip
             "E": decode_type = MSG_EXC;
-            "C": decode_type = MSG_EXC; // same shares @19 as E, the execution price @32 doesn't move the book
+            "C": decode_type = MSG_EXC; // an E plus a price, which doesn't move the book
             "D": decode_type = MSG_DEL;
             "X": decode_type = MSG_CXL;
             "U": decode_type = MSG_RPL;
-            "H": decode_type = MSG_ACT; // doesn't touch the book, sets whether we're allowed to trade the symbol
-            "h": decode_type = MSG_OPH; // same (lowercase h is its own type, 0x68 vs 'H' 0x48)
-            "S": decode_type = MSG_SYS; // tells the book whether it's been there since the day's first order
+            "H": decode_type = MSG_ACT; // halts
+            "h": decode_type = MSG_OPH; // halts too (lowercase is its own type)
+            "S": decode_type = MSG_SYS; // the day's open
             default: decode_type = MSG_NONE; // the other 13 types never matter to us
         endcase
     endfunction
@@ -109,16 +107,16 @@ package msg_pkg;
     //
 
     typedef struct packed{
-        logic[13:0] rsvd; // reserved for C++ padding
+        logic[13:0] rsvd;
         logic valid; // slot occupied
         logic is_buy;
         logic[15:0] stock_locate;
         logic[31:0] price;
         logic[31:0] shares;
         logic[63:0] order_ref_num;
-    } order_entry_t; // 160b with padding (so every field starts on 32-bit boundary)
+    } order_entry_t; // 160b
     
-    localparam int ENTRIES_PER_BUCKET = 4; // each bucket has this many entries in 1 memory word (parallel compared)
+    localparam int ENTRIES_PER_BUCKET = 4; // all 4 come out in 1 read and get compared at once
     localparam int BOOK_ADDR_WIDTH = 10; // 1024 buckets
     localparam int NUM_BUCKETS = 1 << BOOK_ADDR_WIDTH;
     localparam int BOOK_CAP = NUM_BUCKETS * ENTRIES_PER_BUCKET; // 4096 live orders
@@ -129,12 +127,11 @@ package msg_pkg;
         input logic[63:0] order_ref
     );
         logic[15:0] folded;
-        // use XOR folding to get 64b key into a 10b bucket number (mix all 64 bits)
+        // XOR fold, so all 64 bits of the ref count
         folded = order_ref[15:0]
                  ^ order_ref[31:16]
                  ^ order_ref[47:32]
                  ^ order_ref[63:48];
-        // NOTE: DO NOT just take the low 10b of order_ref bc NASDAQ assigns refs sequentially which is a problem for bursts of Adds
         
         hash_order_ref = folded[BOOK_ADDR_WIDTH-1:0];
     endfunction
@@ -142,22 +139,21 @@ package msg_pkg;
     //
 
     typedef struct packed{
-        logic[13:0] rsvd; // word alignment
+        logic[13:0] rsvd;
         logic valid; // level is occupied
         logic[15:0] order_count; // num of orders at this level
         logic[31:0] total_shares; // sum of shares across the orders
         logic[31:0] price; // price represented by this level
-    } level_t; // 96b with padding
+    } level_t; // 96b
 
     localparam int LEVEL_ADDR_WIDTH = 10;
     localparam int NUM_LEVELS = 1 << LEVEL_ADDR_WIDTH;
 
-    // ladder slot for a price: indexed by tick, not hashed
-    // from $1 up every price is a whole penny (Reg NMS bans sub-penny quotes there), so a multiple of 100 = 4*25:
-    // the low 2 bits are always 0 so they get dropped, and since 25 is odd, any 1024 pennies in a row land in 1024 different slots
-    // under $1 the tick is $0.0001, so the price itself is the index
-    // 2 live prices only share a slot if they're exactly 1024 ticks apart ($10.24 from $1 up)
-    // (the old XOR-fold hash only ever hit 256 slots for penny prices and collided on 6,400 of 8,892 symbols in a real day)
+    // a price's ladder slot, by tick
+    // from $1 up prices are whole pennies (multiples of 4*25), so the low 2 bits are always 0 and get dropped
+    // 25 is odd, so any 1024 pennies in a row still land in 1024 different slots
+    // under $1 the tick is $0.0001, so the price is the index
+    // 2 prices only share a slot if they're 1024 ticks apart ($10.24 from $1 up)
     localparam logic[31:0] ONE_DOLLAR = 32'd10000; // 4 implied decimals
     localparam logic[31:0] PENNY = 32'd100; // the tick from $1 up
     localparam logic[31:0] SUB_PENNY = 32'd1; // the tick under $1 ($0.0001)
@@ -186,15 +182,15 @@ package msg_pkg;
         end
     endfunction
 
-    // a price the ladder can't hold: from $1 up it has to be a whole penny, and WALK would step right past a level in between
-    // pennies are multiples of 4 (in $0.0001s) and half pennies never are, so 2 bits catch the SEC's $0.005 tick (Nov 2027)
+    // a price the ladder can't hold: between 2 pennies from $1 up, where WALK would step right past it
+    // pennies are multiples of 4 and half pennies aren't, so 2 bits catch the SEC's $0.005 tick (Nov 2027)
     function automatic logic off_tick(
         input logic[31:0] price
     );
         off_tick = (price >= ONE_DOLLAR) && (price[1:0] != 2'd0);
     endfunction
 
-    // flat widths for mem declarations because Vivado RAM interface needs plain `logic[W-1:0] mem[DEPTH]` look
+    // Vivado only sees a RAM in plain logic[W-1:0] mem[DEPTH], so the structs need flat widths
     localparam int BUCKET_BITS = $bits(bucket_t); // 640b
     localparam int LEVEL_BITS = $bits(level_t); // 96b
 

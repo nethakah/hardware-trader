@@ -1,6 +1,8 @@
 /* verilator lint_off UNUSEDSIGNAL */
 /* verilator lint_off UNUSEDPARAM */
 
+// the whole pipeline: DMA bytes -> async FIFO -> deframer -> parser -> order book -> trade_signal
+// top_csr is how software talks to it, and the latency timers live here
 module top
     import msg_pkg::*;
 (
@@ -117,16 +119,14 @@ module top
     logic book_clearing;
     logic book_from_open;
 
-    // latency measurement/tracker via timestamps since software cant time ns events
+    // latency timers
     logic[31:0] cycle_count; // 1 tick per core_clk
     logic[31:0] order_ingress_cycle; // cycle_count when the last byte of the msg that fired arrived
     logic[31:0] order_packet_cycle; // cycle_count when the first byte of that msg's packet arrived
     logic[31:0] fire_latency_cycles; // cycles from the last byte of the msg that fired to the fire
     logic[31:0] fire_latency_min;
     logic[31:0] fire_latency_max;
-    // first byte of the packet reaching core domain to fire
-    // NOT pipeline depth, moreso dominated by how long bytes take to arrive
-    // in TB this reflects DMA:core clock ratio; in hardware this reflects PS AXI-HP clock
+    // from the packet's first byte, so this is mostly how fast bytes arrive, not how deep the pipeline is
     logic[31:0] packet_latency_cycles;
 
     logic[31:0] curr_latency;
@@ -398,7 +398,6 @@ module top
     );
 
     `ifdef SIM
-        // one-shot end to end: after a fire, nothing fires again until software re-arms
         logic sva_fired_since_arm;
         always_ff @(posedge core_clk) begin
             if (!core_rst_n || $rose(cfg_armed)) begin
@@ -412,13 +411,11 @@ module top
             @(posedge core_clk) disable iff (!core_rst_n)
             order_fire |-> !sva_fired_since_arm
         ) else $error("fired twice on 1 arm");
-        // the msg that fired started its packet before it ended, and both were in the past
-        // (written as distances back from now, so it still holds when cycle_count wraps every ~18 s)
+        // as distances back from now, so it still holds when cycle_count wraps (every ~18 s)
         assert property(
             @(posedge core_clk) disable iff (!core_rst_n)
             order_fire |-> ((cycle_count - order_ingress_cycle) <= (cycle_count - order_packet_cycle))
         ) else $error("fired msg's packet started after the msg ended");
-        // the FIFO adapter only reads what's there
         assert property(
             @(posedge core_clk) disable iff (!core_rst_n)
             fifo_read |-> !fifo_empty

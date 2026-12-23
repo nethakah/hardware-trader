@@ -42,6 +42,7 @@ static constexpr int MAX_MSGS_PER_PACKET = 50;
 static constexpr uint64_t PROGRESS_EVERY = 100000;
 
 static constexpr uint32_t REG_STOCK_LOCATE = 0x14;
+static constexpr uint32_t REG_COMMIT = 0x1C;
 
 static uint64_t sim_time = 0;
 
@@ -348,6 +349,7 @@ int main(int argc, char **argv){
                 if (type == 'R' && is_ticker(msg, ticker)){
                     locate = read_u16_bigendian(&msg[1]); //@1
                     axi_write(dut, REG_STOCK_LOCATE, locate);
+                    axi_write(dut, REG_COMMIT, 1);
                     found = true;
                     std::printf("%s is locate %u\n", argv[2], (unsigned)locate);
                 }

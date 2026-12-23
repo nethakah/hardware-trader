@@ -1,6 +1,8 @@
 /* verilator lint_off UNUSEDSIGNAL */
 /* verilator lint_off UNUSEDPARAM */
 
+// a 2 slot buffer between 2 stages. s_tready only depends on what we hold, never on m_tready,
+// so when the next stage stalls there's still a slot for the item already on its way
 module skid_buffer #(
     parameter int DATA_WIDTH = 32
 )(
@@ -16,54 +18,52 @@ module skid_buffer #(
     input logic m_tready
 );
     typedef enum logic [1:0] {
-        SLOTS0 = 2'd0, // nothing held so nothing to present downstream
-        SLOTS1 = 2'd1, // 1 item held
-        SLOTS2 = 2'd2 // both slots held so upstream needs to stall
+        SLOTS0 = 2'd0, // empty
+        SLOTS1 = 2'd1, // 1 held, in m_tdata
+        SLOTS2 = 2'd2 // spare_data holds a 2nd, so upstream stalls
     } occupancy_enum;
 
     occupancy_enum occupancy;
 
     logic [DATA_WIDTH-1:0] spare_data;
 
-    logic in_xfer; // item is entering this cycle
-    logic out_xfer; // item is leaving this cycle
+    logic in_xfer;
+    logic out_xfer;
 
     assign in_xfer = s_tvalid && s_tready;
     assign out_xfer = m_tvalid && m_tready;
 
-    assign s_tready = (occupancy != SLOTS2); // there's room unless 2 slots full
-    assign m_tvalid = (occupancy != SLOTS0); // smth to offer unless empty
+    assign s_tready = (occupancy != SLOTS2);
+    assign m_tvalid = (occupancy != SLOTS0);
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             occupancy <= SLOTS0;
-            // resetting m_tdata and spare_data is a waste
+            // the data doesn't need a reset, occupancy says if it's real
         end else begin
             case (occupancy)
                 SLOTS0: begin
                     if (in_xfer) begin
-                        m_tdata <= s_tdata; // straight to front slot
+                        m_tdata <= s_tdata;
                         occupancy <= SLOTS1;
                     end
                 end
 
                 SLOTS1: begin
                     if (in_xfer && out_xfer) begin
-                        // 1 leaves + 1 arrives = count unchanged
-                        // new item goes straight to front slot
+                        // 1 in, 1 out
                         m_tdata <= s_tdata;
                     end else if (in_xfer) begin
-                        // 1 arrives + 0 leaves = consumer stalls
+                        // next stage is stalled, so park it
                         spare_data <= s_tdata;
                         occupancy <= SLOTS2;
                     end else if (out_xfer) begin
-                        // 1 leaves + 0 arrives = drain to empty
                         occupancy <= SLOTS0;
                     end
                 end
 
                 SLOTS2: begin
-                    // s_tready low here so no in_xfer possible (upstream alr stalled)
+                    // s_tready is low, so nothing can come in
                     if (out_xfer) begin
                         m_tdata <= spare_data;
                         occupancy <= SLOTS1;

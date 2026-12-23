@@ -14,6 +14,8 @@ REG_ORDER_SHARES = 0x08
 REG_SPREAD_MAX = 0x0C
 REG_SIZE_MIN = 0x10
 REG_STOCK_LOCATE = 0x14
+REG_SIDE = 0x18 # 1 = buy
+REG_COMMIT = 0x1C # puts all the settings above in use at once, and disarms
 REG_BEST_BID_PRICE = 0x20
 REG_BEST_BID_SHARES = 0x24
 REG_BEST_ASK_PRICE = 0x28
@@ -38,16 +40,26 @@ ol = Overlay('tick2trade.bit')
 csr = ol.tick2trade
 dma = ol.axi_dma
 
-# cfg so we dont fire on stale params
-csr.write(REG_STOCK_LOCATE, 1)
+# settings wait on the chip until the commit, so it never sees half of an order
+settings = {
+    REG_STOCK_LOCATE: 1,
+    REG_TRIGGER_PRICE: 1230500,
+    REG_ORDER_SHARES: 500,
+    REG_SPREAD_MAX: 1000,
+    REG_SIZE_MIN: 100,
+    REG_SIDE: 1,
+}
+for reg, value in settings.items():
+    csr.write(reg, value)
+csr.write(REG_COMMIT, 1)
 # a new symbol wipes the book first (1024 cycles), nothing gets in until it's done
 while (csr.read(REG_SYMBOL_STATE) >> 11) & 1:
     pass
-csr.write(REG_TRIGGER_PRICE, 1230500)
-csr.write(REG_ORDER_SHARES, 500)
-csr.write(REG_SPREAD_MAX, 1000)
-csr.write(REG_SIZE_MIN, 100)
-csr.write(REG_CONTROL, 0x3)
+# the commit disarmed, so check what's really in use before arming
+for reg, value in settings.items():
+    if csr.read(reg) != value:
+        raise SystemExit(f'setting 0x{reg:02x} reads {csr.read(reg)}, wanted {value}, not arming')
+csr.write(REG_CONTROL, 0x1)
 
 # 'rb' = read+binary
 f = open('itch_data.bin', 'rb')

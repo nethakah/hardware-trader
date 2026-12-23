@@ -1,6 +1,8 @@
 /* verilator lint_off UNUSEDSIGNAL */
 /* verilator lint_off UNUSEDPARAM */
 
+// fires the preloaded order when a book update meets every condition
+// 1 fire per arm, since top_csr disarms on a fire
 module trade_signal
     import msg_pkg::*;
 (
@@ -16,17 +18,17 @@ module trade_signal
     input logic[31:0] msg_ingress_cycle, // stamps of the msg behind book_valid
     input logic[31:0] msg_packet_cycle,
     input logic symbol_trading, // from H/h: 0 = halted, paused, or no H seen yet (never fire)
-    input logic book_ok, // from the book: 0 = it lost an order or missed the open, so its top can't be trusted (never fire)
+    input logic book_ok, // 0 = it lost an order or missed the open, so its top could be wrong (never fire)
 
-    // cfg_* configuration ports (to be written in software over AXI4-lite)
+    // settings in use, from top_csr
     input logic cfg_armed, // 1=go, 0=killswitch
     input logic cfg_side, // buy=1 or sell=0
     input logic[31:0] cfg_trigger_price, // at this price or better
     input logic[31:0] cfg_order_shares, // size of preloaded order
-    input logic[31:0] cfg_spread_max, // only if market isn't messy (== ask - bid)
-    input logic[31:0] cfg_size_min, // only if enough shares
+    input logic[31:0] cfg_spread_max, // widest ask - bid to trade into
+    input logic[31:0] cfg_size_min, // need at least this many at the top
 
-    // preloaded order (push what we pull from cfg_* from software)
+    // the order going out
     output logic order_fire, // pulse
     output logic order_side,
     output logic[31:0] order_price,
@@ -34,14 +36,13 @@ module trade_signal
     output logic[31:0] order_ingress_cycle, // stamps of the msg that fired, for the latency timers
     output logic[31:0] order_packet_cycle,
 
-    // status (readable over axi4-lite for software)
+    // status
     output logic[31:0] spread,
     output logic[31:0] fire_count
 );
 
 
-// make sure there is actually a market right now (not at baseline values)
-// a bid at or above the ask can't really be sitting there (it would've traded), so that's a wrong book, not a market
+// both sides exist and the bid is under the ask (if it isn't, the book is wrong)
 logic market_valid;
 always_comb begin
     if (best_bid_price == '0 || best_ask_price == 32'hFFFFFFFF || best_bid_price >= best_ask_price) begin
@@ -52,9 +53,7 @@ always_comb begin
     end
 end 
 
-// has the market hit the price we wanted (inputted from software via cfg_*)
-// buying = take the ask so we bring the ask down to our limit or below
-// selling = take the bid so we bring the bid up to our limit or above
+// buying takes the ask, selling takes the bid
 logic price_ok;
 always_comb begin
     if (cfg_side) begin // buy
@@ -65,18 +64,17 @@ always_comb begin
     end 
 end
 
-// is there sufficient size (shares) sitting to fill our buy/sell
+// enough shares on the side we'd take
 logic size_ok;
 always_comb begin
-    if (cfg_side) begin // buy so check what is offered
+    if (cfg_side) begin // buy
         size_ok = (best_ask_shares >= cfg_size_min);
     end 
-    else begin // sell so check what is bid for
+    else begin // sell
         size_ok = (best_bid_shares >= cfg_size_min);
     end
 end
 
-// is the market stable enough to trade into (depends on spread)
 logic spread_ok;
 always_comb begin
     if (market_valid) begin
@@ -89,8 +87,7 @@ always_comb begin
     spread_ok = (spread <= cfg_spread_max);
 end
 
-// check all conditions met
-// symbol_trading sits right next to the kill switch: both are hard NOs no matter what the market looks like
+// anything uncertain is a no
 logic conditions_ok;
 always_comb begin
     if (!cfg_armed || !symbol_trading || !book_ok || !market_valid || !price_ok || !size_ok || !spread_ok) begin
@@ -101,11 +98,12 @@ always_comb begin
     end
 end
 
-// the CSR disarms on a fire, but that lands a cycle later, so a 2nd book update right behind a fire is blocked here
+// the disarm lands a cycle after a fire, so !order_fire blocks a book update right behind it
 logic can_fire;
 assign can_fire = conditions_ok && !order_fire;
 
-// release preloaded order (NO COMPUTING JUST GRABBING FROM cfg_* at the right time)
+// the order is already loaded, so firing only copies it out
+// checked and copied on the same edge, so new settings can't land in the middle
 always_ff @(posedge clk) begin
     if (!rst_n) begin
         order_price <= '0;
@@ -118,13 +116,11 @@ always_ff @(posedge clk) begin
     end
     else begin
         order_fire <= '0; // pulse
-        // fire when book updates, not continuously (works because book_valid is a pulse)
         if (book_valid && can_fire) begin
             order_fire <= 1'b1;
             order_side <= cfg_side;
             
-            // willing to pay up to cfg_trigger_price with up to cfg_order_shares
-            // if market is better, we dont change the order - we still use our limit price because we are willing to pay up to it
+            // our limit goes out even when the market is better
             order_price <= cfg_trigger_price;
             order_shares <= cfg_order_shares;
             order_ingress_cycle <= msg_ingress_cycle;
@@ -134,10 +130,9 @@ always_ff @(posedge clk) begin
     end
 end
 
-// correctness assertions
 `ifdef SIM
 
-    // checked here instead of assumed about the book (an assume would hide the crossed case from a formal tool)
+    // an assert and not an assume, or a formal tool would never try a crossed book
     assert property(
         @(posedge clk) disable iff (!rst_n)
         order_fire |-> $past(best_ask_price > best_bid_price)
@@ -145,17 +140,17 @@ end
 
     assert property(
         @(posedge clk) disable iff (!rst_n)
-        order_fire |=> !order_fire // if order_fire, then must be !order_fire next cycle
+        order_fire |=> !order_fire
     )
     else $error("order_fire held for >1 cycle");
     assert property(
         @(posedge clk) disable iff (!rst_n)
-        order_fire |-> $past(cfg_armed) // if order_fire, then must be armed last cycle
+        order_fire |-> $past(cfg_armed)
     )   
     else $error("order_fire occurred while disarmed");
     assert property(
         @(posedge clk) disable iff (!rst_n)
-        order_fire |-> $past(symbol_trading) // if order_fire, then must have been allowed to trade last cycle
+        order_fire |-> $past(symbol_trading)
     )
     else $error("fired into a halted symbol (or one with no H yet)");
     assert property(
@@ -165,7 +160,7 @@ end
     else $error("fired on a book that lost an order");
     assert property(
         @(posedge clk) disable iff (!rst_n)
-        order_fire |-> $past(market_valid) // if order_fire, then must be valid last cycle
+        order_fire |-> $past(market_valid)
     )
     else $error("fired on invalid market");
     assert property(
@@ -193,7 +188,6 @@ end
         (fire_count != $past(fire_count)) |-> order_fire
     )
     else $error("fire_count incremented without a fire");
-    // every fire had all its conditions true on the update that triggered it
     assert property(
         @(posedge clk) disable iff (!rst_n)
         order_fire |-> $past(price_ok && size_ok && spread_ok)
