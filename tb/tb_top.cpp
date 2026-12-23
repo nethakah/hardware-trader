@@ -829,7 +829,8 @@ static void test_halts_end2end(){
     push_packet(dut, packet, n);
     check(dut->fire_count, 1, "trading now, fires");
     check(axi_read(dut, REG_CONTROL), 0xA, "and the fire disarmed us");
-    axi_write(dut, REG_CONTROL, 0x1); // re-arm so only the halts decide the rest
+    axi_write(dut, REG_CONTROL, 0x8); // clear the fire and re-arm, so only the halts decide the rest
+    axi_write(dut, REG_CONTROL, 0x1);
 
     // 3) seq 5: H 'H' (news pending), then an even better ask
     n = MOLD_HEADER_LEN;
@@ -951,7 +952,8 @@ static void test_gap_trips_kill_switch(){
     check(dut->fire_count, 0, "gap disarmed us before the ask got there");
     check(axi_read(dut, REG_CONTROL), 0x6, "disarmed, [2] says a gap did it");
 
-    // software decides the book is fine and re-arms
+    // software decides the book is fine, clears the gap and re-arms
+    axi_write(dut, REG_CONTROL, 0x4);
     axi_write(dut, REG_CONTROL, 0x1);
     check(axi_read(dut, REG_CONTROL), 0x3, "re-armed, gap bit cleared");
 
@@ -1117,7 +1119,8 @@ static void test_one_shot_end2end(){
     check(dut->fire_count, 1, "no re-send on updates that didn't change anything we went after");
     check(dut->level_collision_count, 0, "(no collisions, so this isn't book_ok blocking it)");
 
-    // software re-arms, the next update fires again
+    // software clears it and re-arms, the next update fires again
+    axi_write(dut, REG_CONTROL, 0x8);
     axi_write(dut, REG_CONTROL, 0x1);
     n = MOLD_HEADER_LEN;
     bid.order_ref_num = 110;
@@ -1562,6 +1565,51 @@ static void test_half_written_config_never_fires(){
     delete dut;
 }
 
+// software looks, msgs get lost, then it arms. it has to find out instead of trading on a book with holes
+static void test_gap_right_before_arming(){
+    std::printf("TEST19: a gap that lands between software's last look and its arm write blocks the arm\n");
+    Vtop *dut = fresh_dut();
+    preload(dut, false, true, 1230500, 100, 1000, 50);
+    push_trading_state(dut, 1, 'T'); // seq 0-1
+    check(axi_read(dut, REG_CONTROL), 0x2, "software looks, nothing tripped");
+
+    uint8_t packet[256];
+    size_t n = trigger_packet(packet, false);
+    build_mold_header(&packet[0], 10, 2); // seq 2-9 never showed up
+    push_packet(dut, packet, n);
+    check(dut->gap_count, 8, "8 msgs lost");
+
+    axi_write(dut, REG_CONTROL, 0x1);
+    check(axi_read(dut, REG_CONTROL), 0x6, "didn't arm, and [2] still says why");
+    OrderAdd bid;
+    bid.stock_locate = 1;
+    bid.tracking_num = 1;
+    bid.timestamp = 1000;
+    bid.order_ref_num = 300;
+    bid.is_buy = true;
+    bid.shares = 500;
+    bid.stock = "AAPL";
+    bid.price = 1229000;
+    uint8_t a_msg[ORDER_ADD_LEN];
+    for (uint64_t seq = 12; seq <= 13; seq++){ // the ask is still at our trigger, so any update would fire if it was armed
+        if (seq == 13){
+            axi_write(dut, REG_CONTROL, 0x4); // software knows now, and decides it's fine
+            axi_write(dut, REG_CONTROL, 0x1);
+        }
+        bid.order_ref_num = 300 + seq;
+        bid.price -= 100;
+        build_order_add(a_msg, bid);
+        n = MOLD_HEADER_LEN;
+        n += build_mold_msg(&packet[n], a_msg, ORDER_ADD_LEN);
+        build_mold_header(&packet[0], seq, 1);
+        push_packet(dut, packet, n);
+        check(dut->fire_count, seq == 13 ? 1 : 0, seq == 13 ? "fires once software cleared it" : "no fire");
+    }
+
+    dut->final();
+    delete dut;
+}
+
 int main(int argc, char **argv){
     Verilated::commandArgs(argc, argv);
 
@@ -1583,6 +1631,7 @@ int main(int argc, char **argv){
     test_mid_day_start_never_fires();
     test_latency_per_type();
     test_half_written_config_never_fires();
+    test_gap_right_before_arming();
 
     std::printf("\n%s (Failures: %d)\n",
                 failures ? "FAILED" : "PASSED", failures);

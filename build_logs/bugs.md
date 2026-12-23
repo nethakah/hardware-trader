@@ -168,3 +168,12 @@ Linting: `verilator --lint-only -Wall --top-module modulename rtl/msg_pkg.sv rtl
 - Symptom: none in the tests until I wrote one for it. Armed to buy 100 at 123.05, software writes shares = 500 on its way to 500 at 122.00, the ask hits 123.05, and 500 shares go out at the old price.
 - Cause: AXI-Lite writes 1 register at a time, and every write went straight to the register trade_signal reads.
 - Fix: writes land in shadow registers, and writing REG_COMMIT copies all 6 settings over on 1 clock edge. It also disarms, so software can read them back before arming.
+
+### bug-31: Arming wiped a warning software never saw
+- Symptom: none in the tests until I wrote one for it. Software looks, nothing's wrong, 8 msgs get lost, then its arm write lands. It armed and fired on a book with 8 msgs missing, and the gap bit was gone.
+- Cause: arming cleared the gap, fire and framing bits, so any of them that came up between the look and the arm got wiped. Being disarmed already, there was nothing else to notice.
+- Fix: it won't arm while one is up, and only software writing a 1 to that bit clears it. Clearing and arming in 1 write clears but doesn't arm, or it'd be the same bug again.
+
+### bug-32: Byte enables were ignored
+- Symptom: none, run.py always writes all 4 bytes. AXI-Lite says a byte only gets written if its `wstrb` bit is 1, so anything writing 1 or 2 bytes would've overwritten the rest of a setting with whatever was on the bus.
+- Fix: settings merge byte by byte. Control, side and commit only care about bit 0, so they need byte 0.

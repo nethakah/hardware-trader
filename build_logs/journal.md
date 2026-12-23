@@ -506,3 +506,14 @@ source fpga/scripts/create_bd.tcl
 - The commit always disarms for now. Staying armed through one can come later, once a risk gate can catch a typo.
 - run.py has to be the new one with this build: the old one never commits, so nothing it writes gets used.
 - 11 deliberate breaks on the new logic. 1 got through at first (the side read back the staged value) and TEST4 checks every setting for that now.
+
+### log-82: Arming can't hide a warning, and top_csr is proven (2026-12-23)
+- The order for software is clear, look, arm, then read control to see if it worked. Clearing has to come before looking: anything that trips after the clear stays up and blocks the arm, so there's no gap in time where one can slip by.
+- A trip in the same cycle as the clear or the arm still wins.
+- A response software never takes still blocks later writes, a disarm included. Left that way: it takes broken software, and gaps, fires and framing errors disarm on their own without the bus.
+- Wrote 22 rules for top_csr from the AXI-Lite spec and the register map, not from the RTL. They get checked 2 ways.
+- Random (TEST15): 5 seeds of 60,000 cycles with random stalls, byte enables, trips and resets against a C++ model. It counts how often each rule's situation came up and fails if one never did. The rarest is a trip landing in the same cycle as an arm, 6 times on seed 1.
+- Formal (formal/): Yosys proves all 22 by induction, so for any input and any number of cycles, not just the ones the test tried. The only assumption is a reset in the first cycle. 5 more asserts tie the model to the registers inside, since induction can otherwise start from a state that never happens.
+- What it doesn't cover: timing, the clock crossings around it, or software doing things in the wrong order.
+- 24 deliberate breaks. The random test catches all 24, and so do the 22 rules on their own in formal, each with a real run from reset in 8 cycles or less.
+- The random reset also turned up an SVA of mine that complained when a reset cleared the settings. The check was wrong, not the RTL.

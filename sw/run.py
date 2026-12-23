@@ -8,7 +8,7 @@ import numpy, time, os
 CORE_PERIOD_NS = 4.167 # 1/240 MHz
 
 # matching localparams in csr module
-REG_CONTROL = 0x00
+REG_CONTROL = 0x00 # [0] arm, [2] gap [3] fired [4] broken framing. those 3 block arming, write 1 to clear
 REG_TRIGGER_PRICE = 0x04
 REG_ORDER_SHARES = 0x08
 REG_SPREAD_MAX = 0x0C
@@ -59,7 +59,14 @@ while (csr.read(REG_SYMBOL_STATE) >> 11) & 1:
 for reg, value in settings.items():
     if csr.read(reg) != value:
         raise SystemExit(f'setting 0x{reg:02x} reads {csr.read(reg)}, wanted {value}, not arming')
+# clear, look, then arm. anything that goes wrong after the look blocks the arm
+csr.write(REG_CONTROL, 0x1C)
+if csr.read(REG_GAP_COUNT) or csr.read(REG_MSG_ERROR_COUNT):
+    raise SystemExit('lost or broken msgs before we even started, not arming')
 csr.write(REG_CONTROL, 0x1)
+control = csr.read(REG_CONTROL)
+if not control & 1:
+    raise SystemExit(f'refused to arm, control reads 0x{control:02x}')
 
 # 'rb' = read+binary
 f = open('itch_data.bin', 'rb')

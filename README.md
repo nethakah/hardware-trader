@@ -25,12 +25,12 @@ Green wires are status (an FSM branches on them), yellow are control (an FSM dri
 ## When it won't fire
 Anything uncertain counts as a no:
 - The symbol isn't confirmed trading: no Stock Trading Action (H) saying 'T' yet, or it's halted market-wide (H) or on Nasdaq itself (Operational Halt, h).
-- There was a sequence gap, or a packet or message whose framing broke. Software has to look and re-arm.
+- There was a sequence gap, or a packet or message whose framing broke. Software has to clear the warning and re-arm. It can't arm while one is up, so it can't miss one.
 - The book isn't whole. Either it wasn't there for the day's open (System Event 'S'), so it's missing orders, or it lost one since (an unknown order, a full bucket, or a price the ladder can't hold).
 - The bid is at or above the ask, which means the book is wrong.
 - Software switched to another stock. That wipes the book and disarms, since the trigger price was for the old one.
 - Software just changed the settings. New ones wait until a commit puts them all in use at once, and the commit disarms so they can be checked first.
-- It already fired. Every fire disarms until software re-arms, until there's a real risk gate.
+- It already fired. Every fire disarms until software clears it and re-arms, until there's a real risk gate.
 
 ## FSMs
 
@@ -72,6 +72,7 @@ Applies each message to the book (add, execute, delete, replace) and finds the n
 ## Testing
 - A Verilator testbench per module, plus one end to end from raw packets to a fired order.
 - A C++ reference model of the book, built differently on purpose so they can't share a bug. It gets checked against the RTL after every message on random streams and on a full real Nasdaq day.
+- Formal proof of top_csr: 22 rules that hold for any input, not just the ones a test tried (formal/).
 - SVAs for the rules that should never break (AXI handshakes, no crossed book, never firing when blocked).
 - Every bug fix starts with a test that fails on the old RTL, and then I break the fix on purpose to make sure the test catches it.
 
@@ -93,10 +94,11 @@ Done:
 - [x] Latency measured from the message that fired, and the book wipes itself on reset or a symbol switch
 - [x] Only trades on a book that's been there since the open
 - [x] Settings that change all at once, so it can't fire on half of a new order
+- [x] top_csr proven with formal: AXI-Lite handshakes, settings, arming
 
 Core:
 - [ ] New Vivado build of the current RTL (the last one is from August)
-- [ ] Formal proofs of the SVAs (SymbiYosys or JasperGold)
+- [ ] Formal proofs of the other modules (Yosys, or JasperGold for the big ones)
 - [ ] Half-penny prices (an SEC rule for Nov 2027). For now one just stops the book from trading
 
 Orders:
@@ -132,6 +134,7 @@ The block design needs fpga/constraints/tick2trade_bd.xdc added by hand, since c
 ## Layout
 - rtl/ is the design, one module per file.
 - tb/ has the testbenches and the reference model, and tb/replay/ runs real Nasdaq days.
+- formal/ has the proofs. `pip install yowasp-yosys`, then `python3 formal/prove.py`.
 - fpga/ has constraints and the Vivado scripts.
 - sw/ is the board side (PYNQ driver, packet generator).
 - docs/ is the diagrams.

@@ -16,7 +16,7 @@ module top_csr #(
 
     // W - Write data channel
     input logic[31:0] s_axi_wdata,
-    input logic[3:0] s_axi_wstrb, // byte enables, not used (every write is the whole 32b)
+    input logic[3:0] s_axi_wstrb, // byte enables, a byte only gets written if its bit is 1
     input logic s_axi_wvalid,
     output logic s_axi_wready,
 
@@ -75,7 +75,7 @@ module top_csr #(
 );
 
     // register map
-    localparam logic[5:0] REG_CONTROL = 6'h00; // RW; [0]=armed, the rest are R: [1]=side in use (1=buy), disarmed by [2]=a gap [3]=a fire [4]=broken framing
+    localparam logic[5:0] REG_CONTROL = 6'h00; // RW; [0]=armed [1]=R; side in use (1=buy), disarmed by [2]=a gap [3]=a fire [4]=broken framing (write 1 to clear)
     localparam logic[5:0] REG_TRIGGER_PRICE = 6'h01; // RW; fire when market hits this
     localparam logic[5:0] REG_ORDER_SHARES = 6'h02; // RW; size of preloaded order
     localparam logic[5:0] REG_SPREAD_MAX = 6'h03; // RW; max spread
@@ -116,6 +116,7 @@ module top_csr #(
     logic w_held;
     logic[5:0] aw_index;
     logic[31:0] w_data;
+    logic[3:0] w_strb;
 
     assign s_axi_awready = !aw_held;
     assign s_axi_wready = !w_held;
@@ -131,7 +132,20 @@ module top_csr #(
     logic[31:0] shadow_size_min;
     logic[15:0] shadow_stock_locate;
 
-    // why we got disarmed. software re-arming clears all 3
+    // the bytes wstrb marks come from the write, the rest keep what they had
+    function automatic logic[31:0] merge_bytes(
+        input logic[31:0] old_data,
+        input logic[31:0] new_data,
+        input logic[3:0] strb
+    );
+        for (int i = 0; i < 4; i++) begin
+            merge_bytes[8*i +: 8] = strb[i] ? new_data[8*i +: 8] : old_data[8*i +: 8];
+        end
+    endfunction
+
+    // why we got disarmed. it can't arm while any of these is up, and arming doesn't clear them
+    // (it used to, so one that landed right before the arm write got wiped without software seeing it)
+    // software goes: clear, look at the counts, arm. anything after the look blocks the arm
     logic gap_tripped;
 
     // 1 fire per arm until there's a risk gate: with no fills coming back, we can't tell new shares from ones we already went after
@@ -140,12 +154,16 @@ module top_csr #(
     // msgs lost to broken framing may never show up as a gap
     logic frame_tripped;
 
+    logic tripped;
+    assign tripped = gap_tripped || fire_tripped || frame_tripped;
+
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             aw_held <= '0;
             w_held <= '0;
             aw_index <= '0;
             w_data <= '0;
+            w_strb <= '0;
             s_axi_bvalid <= '0;
 
             cfg_armed <= '0;
@@ -173,37 +191,41 @@ module top_csr #(
             if (s_axi_wvalid && s_axi_wready) begin
                 w_held <= 1'b1;
                 w_data <= s_axi_wdata;
+                w_strb <= s_axi_wstrb;
             end
             if (write_commit && !s_axi_bvalid) begin
                 case (aw_index)
                     REG_CONTROL: begin
-                        cfg_armed <= w_data[0];
-                        if (w_data[0]) begin
-                            gap_tripped <= '0; // software says the book is good again
-                            fire_tripped <= '0;
-                            frame_tripped <= '0;
+                        if (w_strb[0]) begin
+                            // tripped is from before this write, so 1 write can't clear and arm
+                            cfg_armed <= w_data[0] && !tripped;
+                            gap_tripped <= gap_tripped && !w_data[2];
+                            fire_tripped <= fire_tripped && !w_data[3];
+                            frame_tripped <= frame_tripped && !w_data[4];
                         end
                     end
                     REG_TRIGGER_PRICE: begin
-                        shadow_trigger_price <= w_data;
+                        shadow_trigger_price <= merge_bytes(shadow_trigger_price, w_data, w_strb);
                     end
                     REG_ORDER_SHARES: begin
-                        shadow_order_shares <= w_data;
+                        shadow_order_shares <= merge_bytes(shadow_order_shares, w_data, w_strb);
                     end
                     REG_SPREAD_MAX: begin
-                        shadow_spread_max <= w_data;
+                        shadow_spread_max <= merge_bytes(shadow_spread_max, w_data, w_strb);
                     end
                     REG_SIZE_MIN: begin
-                        shadow_size_min <= w_data;
+                        shadow_size_min <= merge_bytes(shadow_size_min, w_data, w_strb);
                     end
                     REG_STOCK_LOCATE: begin
-                        shadow_stock_locate <= w_data[15:0];
+                        shadow_stock_locate <= 16'(merge_bytes({16'd0, shadow_stock_locate}, w_data, w_strb));
                     end
                     REG_SIDE: begin
-                        shadow_side <= w_data[0];
+                        if (w_strb[0]) begin
+                            shadow_side <= w_data[0];
+                        end
                     end
                     REG_COMMIT: begin
-                        if (w_data[0]) begin
+                        if (w_strb[0] && w_data[0]) begin
                             cfg_side <= shadow_side;
                             cfg_trigger_price <= shadow_trigger_price;
                             cfg_order_shares <= shadow_order_shares;
@@ -381,11 +403,15 @@ module top_csr #(
     ) else $error("still armed after a symbol change");
     assert property(
         @(posedge clk) disable iff (!rst_n)
+        cfg_armed |-> !tripped
+    ) else $error("armed over a trip software hasn't cleared");
+    assert property(
+        @(posedge clk) disable iff (!rst_n)
         $rose(cfg_armed) |-> $past(write_commit && aw_index == REG_CONTROL && w_data[0])
     ) else $error("armed by something other than a control write");
     assert property(
         @(posedge clk) disable iff (!rst_n)
-        !$stable({cfg_side, cfg_trigger_price, cfg_order_shares, cfg_spread_max, cfg_size_min, cfg_stock_locate})
+        $past(rst_n) && !$stable({cfg_side, cfg_trigger_price, cfg_order_shares, cfg_spread_max, cfg_size_min, cfg_stock_locate})
         |-> $past(write_commit && aw_index == REG_COMMIT && w_data[0]) && !cfg_armed
     ) else $error("a setting changed without a commit, or stayed armed through one");
     assert property(

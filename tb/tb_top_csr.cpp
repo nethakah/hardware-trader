@@ -8,6 +8,8 @@ verilator --cc --exe --build -j 0 --assert +define+SIM --top-module top_csr rtl/
 #include <verilated.h>
 #include <cstdio>
 #include <cstdint>
+#include <deque>
+#include <random>
 #include "contracts.hpp"
 
 static int failures = 0;
@@ -120,6 +122,7 @@ static void axi_write(
     Vtop_csr *dut,
     uint32_t addr,
     uint32_t data,
+    uint8_t strb = 0xF, // 1 bit per byte, 0 = leave that byte alone
     int max_wait = 100
 ){
     REQUIRES(dut != nullptr);
@@ -129,7 +132,7 @@ static void axi_write(
     dut->s_axi_awvalid = 1;
     dut->s_axi_awaddr = addr & 0xFF;
     dut->s_axi_wdata = data;
-    dut->s_axi_wstrb = 0xF;
+    dut->s_axi_wstrb = strb;
     dut->s_axi_wvalid = 1;
     dut->s_axi_bready = 1;
 
@@ -433,7 +436,7 @@ static void test_write_split_channels(){
 
 // a sequence gap trips the kill switch, and only software re-arming clears it
 static void test_gap_trips_kill_switch(){
-    std::printf("TEST9: a sequence gap disarms until software re-arms\n");
+    std::printf("TEST9: a sequence gap disarms until software clears it and re-arms\n");
     Vtop_csr *dut = fresh_dut();
 
     axi_write(dut, REG_SIDE, 1); // buy
@@ -449,9 +452,10 @@ static void test_gap_trips_kill_switch(){
     check(dut->cfg_side, 1, "side untouched");
     check(axi_read(dut, REG_CONTROL), 0x6, "[2] says a gap did it, [1] side kept");
 
+    axi_write(dut, REG_CONTROL, 0x4); // clear the gap bit
     axi_write(dut, REG_CONTROL, 0x1);
     check(dut->cfg_armed, 1, "software re-armed");
-    check(axi_read(dut, REG_CONTROL), 0x3, "re-arming clears the gap bit");
+    check(axi_read(dut, REG_CONTROL), 0x3, "gap bit is gone");
 
     // gap in the EXACT cycle a re-arm commits: the gap has to win (fail closed)
     axi_write(dut, REG_CONTROL, 0x0);
@@ -491,19 +495,23 @@ static void test_fire_disarms(){
     check(dut->cfg_side, 1, "side untouched");
     check(axi_read(dut, REG_CONTROL), 0xA, "[3] says a fire did it, [1] side kept");
 
+    axi_write(dut, REG_CONTROL, 0x8); // clear the fire bit
     axi_write(dut, REG_CONTROL, 0x1);
     check(dut->cfg_armed, 1, "software re-armed");
-    check(axi_read(dut, REG_CONTROL), 0x3, "re-arming clears the fire bit");
+    check(axi_read(dut, REG_CONTROL), 0x3, "fire bit is gone");
 
-    // gap and fire bits are separate, and a re-arm clears both
+    // gap and fire bits are separate
     dut->gap_detected = 1;
     dut->order_fire = 1;
     tick(dut);
     dut->gap_detected = 0;
     dut->order_fire = 0;
     check(axi_read(dut, REG_CONTROL), 0xE, "both bits set");
+    axi_write(dut, REG_CONTROL, 0x8);
+    check(axi_read(dut, REG_CONTROL), 0x6, "clearing the fire leaves the gap");
+    axi_write(dut, REG_CONTROL, 0x4);
     axi_write(dut, REG_CONTROL, 0x1);
-    check(axi_read(dut, REG_CONTROL), 0x3, "both cleared by 1 re-arm");
+    check(axi_read(dut, REG_CONTROL), 0x3, "both cleared, armed again");
 
     // a fire in the EXACT cycle a re-arm commits still disarms
     axi_write(dut, REG_CONTROL, 0x0);
@@ -539,8 +547,9 @@ static void test_frame_error_disarms(){
     dut->frame_error = 0;
     check(dut->cfg_armed, 0, "disarmed");
     check(axi_read(dut, REG_CONTROL), 0x12, "[4] says bad framing did it, [1] side kept");
+    axi_write(dut, REG_CONTROL, 0x10);
     axi_write(dut, REG_CONTROL, 0x1);
-    check(axi_read(dut, REG_CONTROL), 0x3, "re-arming clears it");
+    check(axi_read(dut, REG_CONTROL), 0x3, "cleared, armed again");
 
     dut->dup_count = 17;
     dut->msg_error_count = 4;
@@ -614,6 +623,327 @@ static void test_symbol_change_disarms(){
     delete dut;
 }
 
+// arming used to wipe the trip bits, so one that landed right before the arm write went unseen
+static void test_no_arming_over_a_trip(){
+    std::printf("TEST13: can't arm until software clears what tripped\n");
+    for (uint32_t bit : {0x4, 0x8, 0x10}){ // gap, fire, framing
+        Vtop_csr *dut = fresh_dut();
+        check(axi_read(dut, REG_CONTROL), 0x0, "software looks, nothing tripped");
+        dut->gap_detected = bit == 0x4;
+        dut->order_fire = bit == 0x8;
+        dut->frame_error = bit == 0x10;
+        tick(dut);
+        dut->gap_detected = 0;
+        dut->order_fire = 0;
+        dut->frame_error = 0;
+        axi_write(dut, REG_CONTROL, 0x1); // too late, it didn't see that
+        check(dut->cfg_armed, 0, "refuses to arm");
+        check(axi_read(dut, REG_CONTROL), bit, "and still says why");
+        axi_write(dut, REG_CONTROL, bit | 0x1); // clear and arm in 1 write would skip looking again
+        check(dut->cfg_armed, 0, "1 write can't clear and arm");
+        check(axi_read(dut, REG_CONTROL), 0x0, "it did clear");
+        axi_write(dut, REG_CONTROL, 0x1);
+        check(dut->cfg_armed, 1, "arms once it's clear");
+
+        dut->final();
+        delete dut;
+    }
+}
+
+static void test_byte_enables(){
+    std::printf("TEST14: only the bytes wstrb marks get written\n");
+    Vtop_csr *dut = fresh_dut();
+
+    axi_write(dut, REG_TRIGGER_PRICE, 0x11223344);
+    axi_write(dut, REG_TRIGGER_PRICE, 0xAABBCCDD, 0x5); // bytes 0 and 2
+    axi_write(dut, REG_STOCK_LOCATE, 0x1234);
+    axi_write(dut, REG_STOCK_LOCATE, 0xFFFFFF77, 0x1);
+    axi_write(dut, REG_SIDE, 1);
+    axi_write(dut, REG_SIDE, 0, 0xE); // bit 0 isn't in any of these bytes
+    axi_write(dut, REG_COMMIT, 1, 0xE);
+    check(dut->cfg_trigger_price, 0, "not a commit without byte 0");
+    axi_write(dut, REG_COMMIT, 1);
+    check(dut->cfg_trigger_price, 0x11BB33DD, "price mixes the 2 writes");
+    check(dut->cfg_stock_locate, 0x1277, "locate keeps its top byte");
+    check(dut->cfg_side, 1, "side untouched");
+    axi_write(dut, REG_CONTROL, 0x1, 0xE);
+    check(dut->cfg_armed, 0, "not armed without byte 0");
+    axi_write(dut, REG_CONTROL, 0x1);
+    axi_write(dut, REG_CONTROL, 0x0, 0x0);
+    check(dut->cfg_armed, 1, "a write with no bytes does nothing");
+
+    dut->final();
+    delete dut;
+}
+
+// what the registers should hold, written from the rules and not from the RTL
+// a write counts once its response shows up, so an early, late, lost or repeated one doesn't match
+struct CsrModel {
+    uint32_t staged[7] = {}; // by register number: 1 price, 2 shares, 3 spread, 4 size, 5 locate, 6 side
+    uint32_t in_use[7] = {};
+    bool armed = false;
+    uint32_t trips = 0; // [2] gap [3] fire [4] framing, same spots as REG_CONTROL
+
+    void write(uint32_t reg, uint32_t data, uint8_t strb){
+        uint32_t mask = 0;
+        for (int b = 0; b < 4; b++){
+            if (strb >> b & 1){
+                mask |= 0xFFu << (8 * b);
+            }
+        }
+        data &= mask;
+        if (reg == 0 && (strb & 1)){
+            armed = (data & 1) && !trips;
+            trips &= ~data;
+        }
+        else if (reg >= 1 && reg <= 6){
+            uint32_t width = reg == 5 ? 0xFFFF : reg == 6 ? 0x1 : 0xFFFFFFFF;
+            staged[reg] = ((staged[reg] & ~mask) | data) & width;
+        }
+        else if (reg == 7 && (data & 1)){
+            for (int i = 1; i <= 6; i++){
+                in_use[i] = staged[i];
+            }
+            armed = false;
+        }
+    }
+    void events(bool gap, bool fire, bool framing){
+        uint32_t hit = (gap ? 0x4 : 0) | (fire ? 0x8 : 0) | (framing ? 0x10 : 0);
+        trips |= hit;
+        armed = armed && !hit;
+    }
+    uint32_t control() const {
+        return trips | in_use[6] << 1 | (armed ? 1 : 0);
+    }
+};
+
+// every rule has to come up at least once, or it wasn't tested
+struct Seen {
+    const char *rule;
+    uint64_t count = 0;
+};
+
+static void test_random_against_model(uint32_t seed){
+    std::printf("TEST15: random traffic against the rules, seed %u\n", seed);
+    Vtop_csr *dut = fresh_dut();
+    std::mt19937 rng(seed);
+    auto one_in = [&](uint32_t n){ return rng() % n == 0; };
+    int failures_before = failures;
+
+    struct Write { uint32_t data; uint8_t strb; };
+    CsrModel model;
+    std::deque<uint32_t> addrs; // accepted, waiting for their other half or response
+    std::deque<Write> datas;
+    std::deque<uint32_t> reads; // what each accepted read should come back with
+    uint64_t writes_in = 0, writes_out = 0, reads_in = 0, reads_out = 0;
+    int write_wait = 0, read_wait = 0;
+    int addr_lead = 0;
+
+    Seen b_stall{"R1 B stalled"}, r_stall{"R1 R stalled"}, addr_first{"R3 address first"}, data_first{"R3 data first"},
+        no_gaps{"R5 write with no gaps or stalls"}, read_past_b{"R6 read done during a B stall"}, write_past_r{"R6 write done during an R stall"},
+        part_strb{"R8 partial write"}, status_read{"R10 status read"}, ro_write{"R11 write to RO or unmapped"}, unmapped_read{"R11 read of unmapped"},
+        stage_and_read{"R12 setting read while it's staged"}, commits{"R13 commit"}, commit_armed{"R14 commit while armed"}, commit_zero{"R15 commit with 0"},
+        arms{"R17 armed"}, disarms{"R17 disarmed by a write"}, trip_armed{"R18 tripped while armed"}, trip_many{"R18 2+ trips at once"}, trip_vs_arm{"R19 trip in the same cycle as an arm"},
+        refused{"R20 arm refused over a trip"}, clears{"R20 trip cleared"}, resets{"R21 reset"}, reset_mid{"R22 reset in the middle of a transaction"};
+
+    static constexpr int CYCLES = 60000;
+    static constexpr int DRAIN = 50; // way more than any response takes, so nothing should be left
+    static constexpr int MAX_WAIT = 4; // a response has to show up within this many cycles
+    for (int cycle = 0; cycle < CYCLES + DRAIN && failures - failures_before < 5; cycle++){
+        bool drain = cycle >= CYCLES;
+        int mode = cycle / 500 % 4; // 0 = no gaps or stalls, 1 = random, 2 = slow software, 3 = mostly idle
+        uint32_t gap = mode == 0 ? 1 : mode == 3 ? 20 : 3;
+        uint32_t stall = mode == 0 ? 0 : mode == 2 ? 8 : 2;
+
+        dut->clk = 0;
+        dut->rst_n = drain || !one_in(1500);
+        // a valid that hasn't been taken has to stay up with the same contents
+        if (!dut->s_axi_awvalid && !drain && one_in(gap)){
+            dut->s_axi_awvalid = 1;
+            dut->s_axi_awaddr = (one_in(5) ? rng() % 64 : rng() % 8) * 4;
+        }
+        if (!dut->s_axi_wvalid && !drain && one_in(gap)){
+            dut->s_axi_wvalid = 1;
+            uint32_t kind = rng() % 6;
+            dut->s_axi_wdata = kind < 2 ? 1 : kind == 2 ? 0x1C : kind == 3 ? 0 : rng();
+            dut->s_axi_wstrb = one_in(5) ? rng() % 16 : 0xF;
+        }
+        if (drain && addrs.size() + dut->s_axi_awvalid != datas.size() + dut->s_axi_wvalid){ // let a half finished write finish
+            if (addrs.size() + dut->s_axi_awvalid > datas.size() + dut->s_axi_wvalid){
+                dut->s_axi_wvalid = 1;
+            }
+            else {
+                dut->s_axi_awvalid = 1;
+            }
+        }
+        if (!dut->s_axi_arvalid && !drain && one_in(gap)){
+            dut->s_axi_arvalid = 1;
+            dut->s_axi_araddr = (one_in(2) ? rng() % 64 : rng() % 8) * 4;
+        }
+        dut->s_axi_bready = drain || stall == 0 || one_in(stall);
+        dut->s_axi_rready = drain || stall == 0 || one_in(stall);
+        uint32_t events = mode == 0 ? 400 : 40;
+        dut->gap_detected = one_in(events);
+        dut->order_fire = one_in(events);
+        dut->frame_error = one_in(events) || (dut->gap_detected && one_in(3));
+
+        // a different number on every status port every cycle
+        uint32_t st[26] = {};
+        for (int i = 8; i < 26; i++){
+            st[i] = rng();
+        }
+        st[23] &= 0x1FFF;
+        dut->best_bid_price = st[8]; dut->best_bid_shares = st[9]; dut->best_ask_price = st[10]; dut->best_ask_shares = st[11];
+        dut->spread = st[12]; dut->fire_count = st[13]; dut->packet_count = st[14]; dut->gap_count = st[15];
+        dut->miss_count = st[16]; dut->overflow_count = st[17]; dut->level_collision_count = st[18]; dut->fire_latency_cycles = st[19];
+        dut->fire_latency_min = st[20]; dut->fire_latency_max = st[21]; dut->packet_latency_cycles = st[22];
+        dut->trading_state = st[23] & 0xFF; dut->nasdaq_op_halted = st[23] >> 8 & 1; dut->symbol_trading = st[23] >> 9 & 1;
+        dut->book_ok = st[23] >> 10 & 1; dut->book_clearing = st[23] >> 11 & 1; dut->book_from_open = st[23] >> 12 & 1;
+        dut->dup_count = st[24]; dut->msg_error_count = st[25];
+        dut->eval();
+
+        bool aw = dut->s_axi_awvalid && dut->s_axi_awready;
+        bool w = dut->s_axi_wvalid && dut->s_axi_wready;
+        bool ar = dut->s_axi_arvalid && dut->s_axi_arready;
+        bool b_was = dut->s_axi_bvalid, b = b_was && dut->s_axi_bready;
+        bool r_was = dut->s_axi_rvalid, r = r_was && dut->s_axi_rready;
+        uint32_t rdata_was = dut->s_axi_rdata;
+        uint32_t ar_reg = dut->s_axi_araddr >> 2;
+        // a read gives what was there the cycle it got accepted
+        uint32_t want = ar_reg == 0 ? model.control() : ar_reg <= 6 ? model.in_use[ar_reg] : ar_reg >= 8 && ar_reg < 26 ? st[ar_reg] : 0;
+
+        dut->clk = 1;
+        dut->eval();
+
+        if (!dut->rst_n){
+            resets.count++;
+            reset_mid.count += !addrs.empty() || !datas.empty() || !reads.empty() || b_was || r_was;
+            model = CsrModel();
+            addrs.clear();
+            datas.clear();
+            reads.clear();
+            writes_in = writes_out = reads_in = reads_out = 0;
+            write_wait = read_wait = 0;
+            check(dut->s_axi_bvalid, 0, "R21 bvalid low in reset");
+            check(dut->s_axi_rvalid, 0, "R21 rvalid low in reset");
+            dut->s_axi_awvalid = 0;
+            dut->s_axi_wvalid = 0;
+            dut->s_axi_arvalid = 0;
+        }
+        else {
+            if (aw){
+                addrs.push_back(dut->s_axi_awaddr >> 2);
+                writes_in++;
+            }
+            if (w){
+                datas.push_back({dut->s_axi_wdata, (uint8_t)dut->s_axi_wstrb});
+            }
+            addr_lead = (int)addrs.size() - (int)datas.size();
+            addr_first.count += addr_lead > 0;
+            data_first.count += addr_lead < 0;
+            if (ar){
+                reads.push_back(want);
+                reads_in++;
+                status_read.count += ar_reg >= 8 && ar_reg < 26;
+                unmapped_read.count += ar_reg >= 26;
+                stage_and_read.count += ar_reg >= 1 && ar_reg <= 6 && model.staged[ar_reg] != model.in_use[ar_reg];
+            }
+
+            // responses: held while stalled, 1 per request, in order
+            if (b_was && !b){
+                b_stall.count++;
+                check(dut->s_axi_bvalid, 1, "R1 bvalid held");
+            }
+            bool applied_arm = false;
+            if (dut->s_axi_bvalid && (!b_was || b)){
+                no_gaps.count += mode == 0;
+                if (addrs.empty() || datas.empty()){
+                    check(0, 1, "R4/R5 a response with no whole write behind it");
+                }
+                else {
+                    uint32_t reg = addrs.front();
+                    Write wr = datas.front();
+                    addrs.pop_front();
+                    datas.pop_front();
+                    writes_out++;
+                    bool on = (wr.strb & 1) && (wr.data & 1);
+                    part_strb.count += wr.strb != 0xF;
+                    ro_write.count += reg >= 8;
+                    commits.count += reg == 7 && on;
+                    commit_armed.count += reg == 7 && on && model.armed;
+                    commit_zero.count += reg == 7 && !on;
+                    refused.count += reg == 0 && on && model.trips;
+                    clears.count += reg == 0 && (wr.strb & 1) && (wr.data & model.trips);
+                    disarms.count += reg == 0 && (wr.strb & 1) && !on && model.armed;
+                    write_past_r.count += r_was && !r;
+                    model.write(reg, wr.data, wr.strb);
+                    applied_arm = reg == 0 && on && model.armed;
+                    arms.count += applied_arm;
+                }
+            }
+            if (r_was && !r){
+                r_stall.count++;
+                check(dut->s_axi_rvalid, 1, "R1 rvalid held");
+                check(dut->s_axi_rdata, rdata_was, "R1 rdata held");
+            }
+            if (dut->s_axi_rvalid && (!r_was || r)){
+                if (reads.empty()){
+                    check(0, 1, "R5 read data nobody asked for");
+                }
+                else {
+                    check(dut->s_axi_rdata, reads.front(), "R7/R10/R11/R12 read data");
+                    reads.pop_front();
+                    reads_out++;
+                    read_past_b.count += b_was && !b;
+                }
+            }
+            check(dut->s_axi_bvalid ? dut->s_axi_bresp : 0, 0, "R9 bresp OKAY");
+            check(dut->s_axi_rvalid ? dut->s_axi_rresp : 0, 0, "R9 rresp OKAY");
+
+            // events land after the write, so they win
+            int hits = dut->gap_detected + dut->order_fire + dut->frame_error;
+            trip_armed.count += hits && model.armed;
+            trip_many.count += hits > 1;
+            trip_vs_arm.count += hits && applied_arm;
+            model.events(dut->gap_detected, dut->order_fire, dut->frame_error);
+
+            // nothing gets stuck. a write may wait on a response software hasn't taken, a read never waits on a write
+            write_wait = !addrs.empty() && !datas.empty() && !dut->s_axi_bvalid ? write_wait + 1 : 0;
+            read_wait = !reads.empty() && !dut->s_axi_rvalid ? read_wait + 1 : 0;
+            check(write_wait <= MAX_WAIT, 1, "R2 write response is late");
+            check(read_wait <= MAX_WAIT, 1, "R2/R6 read response is late");
+            // taken, so it can drop or change
+            dut->s_axi_awvalid = dut->s_axi_awvalid && !aw;
+            dut->s_axi_wvalid = dut->s_axi_wvalid && !w;
+            dut->s_axi_arvalid = dut->s_axi_arvalid && !ar;
+        }
+
+        check(dut->cfg_armed, model.armed, "R14/R17-R21 armed");
+        check(dut->cfg_trigger_price, model.in_use[1], "R12-R16 price");
+        check(dut->cfg_order_shares, model.in_use[2], "R12-R16 shares");
+        check(dut->cfg_spread_max, model.in_use[3], "R12-R16 spread");
+        check(dut->cfg_size_min, model.in_use[4], "R12-R16 size");
+        check(dut->cfg_stock_locate, model.in_use[5], "R12-R16 locate");
+        check(dut->cfg_side, model.in_use[6], "R12-R16 side");
+        if (failures != failures_before){
+            std::printf("    seed %u, cycle %d\n", seed, cycle);
+        }
+    }
+    check(addrs.size() + datas.size() + reads.size(), 0, "R5 something never got a response");
+    check(writes_out, writes_in, "R5 1 response per write");
+    check(reads_out, reads_in, "R5 1 response per read");
+    for (const Seen &s : {b_stall, r_stall, addr_first, data_first, no_gaps, read_past_b, write_past_r, part_strb, status_read, ro_write, unmapped_read,
+                          stage_and_read, commits, commit_armed, commit_zero, arms, disarms, trip_armed, trip_many, trip_vs_arm, refused, clears, resets, reset_mid}){
+        if (seed == 1){
+            std::printf("    %-42s %llu\n", s.rule, (unsigned long long)s.count);
+        }
+        check(s.count > 0, 1, s.rule);
+    }
+
+    dut->final();
+    delete dut;
+}
+
 int main(int argc, char **argv){
     Verilated::commandArgs(argc, argv);
 
@@ -629,6 +959,11 @@ int main(int argc, char **argv){
     test_fire_disarms();
     test_frame_error_disarms();
     test_symbol_change_disarms();
+    test_no_arming_over_a_trip();
+    test_byte_enables();
+    for (uint32_t seed = 1; seed <= 5; seed++){
+        test_random_against_model(seed);
+    }
 
     std::printf("\n%s (Failures: %d)\n",
                 failures ? "FAILED" : "PASSED", failures);
