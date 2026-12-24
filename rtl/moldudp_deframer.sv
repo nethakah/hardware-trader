@@ -3,12 +3,14 @@
 
 // takes the MoldUDP64 header off each packet and passes on the ITCH msgs inside, every sequence number exactly once
 // - repeats get dropped, gaps get counted
+// - packets from another session get dropped, since their numbers have nothing to do with ours
 // - if a packet's framing breaks, the rest of it gets dropped and the next packet starts clean
 module moldudp_deframer
     import msg_pkg::*;
 (
     input logic clk,
     input logic rst_n,
+    input logic restart, // 1 cycle pulse from software: forget the session, the next whole packet picks the new one
 
     // axi4-stream slave
     input logic[7:0] s_axis_tdata, // raw packet bytes
@@ -31,11 +33,12 @@ module moldudp_deframer
     output logic[31:0] packet_count, // total packets seen
     output logic packet_error,
     output logic frame_error, // 1 cycle pulse: this packet broke its own framing, so msgs may be lost with no gap to show it
+    output logic session_error, // 1 cycle pulse: dropped a packet from another session
     output logic[31:0] dup_count // packets dropped because every msg in them was already applied
 );
     
     typedef enum logic[2:0]{
-        READ_SESSION = 3'd0, // 10 header bytes; discarded
+        READ_SESSION = 3'd0, // 10 header bytes; has to match the first packet's
         READ_SEQUENCE = 3'd1, // 8 bytes; sequence_num
         READ_COUNT = 3'd2, // 2 bytes; msg_count - gap check here
         READ_LEN = 3'd3, // 2 bytes; curr_msg_len
@@ -49,6 +52,14 @@ module moldudp_deframer
     logic[15:0] curr_msg_len; // bytes left in curr msg
     logic[63:0] expected_sequence; // seq of the next msg we need
     logic first_packet; // nothing to compare the first packet to
+
+    // sequence numbers only mean something inside 1 session. a new one can count from 1 again
+    logic[9:0][7:0] session; // the first packet's
+    logic session_differs; // some byte of this packet's didn't match
+
+    // after this cycle we're between packets, not partway through one
+    logic between_packets;
+    assign between_packets = (s_axis_tvalid && s_axis_tready) ? s_axis_tlast : (state == READ_SESSION && byte_count == 4'd0);
 
     // msgs at the front of this packet that we already have
     logic[15:0] skip_msgs;
@@ -87,10 +98,12 @@ module moldudp_deframer
             frame_error <= '0;
             dup_count <= '0;
             skip_msgs <= '0;
+            session_error <= '0;
         end
         else begin
             gap_detected <= 1'b0;
             frame_error <= 1'b0;
+            session_error <= 1'b0;
 
             if (m_axis_tready) begin
                 m_axis_tvalid <= 1'b0; // only once it's taken
@@ -103,6 +116,11 @@ module moldudp_deframer
                         if (byte_count == 4'd0) begin
                             packet_start_cycle <= s_axis_tuser;
                         end
+                        if (first_packet) begin
+                            session[byte_count] <= s_axis_tdata;
+                        end
+                        // byte 0 starts the compare over
+                        session_differs <= (byte_count != 4'd0 && session_differs) || (s_axis_tdata != session[byte_count]);
                         if (s_axis_tlast) begin
                             // a packet can't end inside its header: drop it, the next byte starts a new one
                             packet_error <= 1'b1;
@@ -147,7 +165,11 @@ module moldudp_deframer
                             first_packet <= 1'b0;
                             skip_msgs <= '0;
 
-                            if (behind) begin
+                            if (!first_packet && session_differs) begin
+                                session_error <= 1'b1;
+                                state <= s_axis_tlast ? READ_SESSION : DROP;
+                            end
+                            else if (behind) begin
                                 // already applied all of it (or it's an old heartbeat, which says nothing new)
                                 if (header_only || packet_end <= expected_sequence) begin
                                     if (!header_only) begin
@@ -297,6 +319,14 @@ module moldudp_deframer
                     default: ;
                 endcase
             end
+
+            // last, so it beats whatever this byte was doing
+            if (restart) begin
+                first_packet <= 1'b1;
+                m_axis_tvalid <= 1'b0;
+                byte_count <= '0;
+                state <= between_packets ? READ_SESSION : DROP;
+            end
         end
     end
 
@@ -306,7 +336,7 @@ module moldudp_deframer
             m_axis_tvalid |-> $past(state == PASS_DATA)
         ) else $error("used a byte outside PASS_DATA");
         assert property(
-            @(posedge clk) disable iff (!rst_n)
+            @(posedge clk) disable iff (!rst_n || restart)
             (m_axis_tvalid && !m_axis_tready) |=> m_axis_tvalid
         ) else $error("AXI error (tvalid dropped before we accepted from prev cycle handshake)");
         assert property(
@@ -341,6 +371,14 @@ module moldudp_deframer
             @(posedge clk) disable iff (!rst_n)
             frame_error |-> packet_error
         ) else $error("framing error without packet_error");
+        assert property(
+            @(posedge clk) disable iff (!rst_n)
+            session_error |-> (state == DROP || state == READ_SESSION) && !gap_detected && $stable(expected_sequence)
+        ) else $error("a packet from another session changed something");
+        assert property(
+            @(posedge clk) disable iff (!rst_n)
+            restart |=> (first_packet && !m_axis_tvalid && (state == READ_SESSION || state == DROP))
+        ) else $error("restart left something from the old session");
         // backwards would let old msgs in again
         assert property(
             @(posedge clk) disable iff (!rst_n)
@@ -354,7 +392,7 @@ module moldudp_deframer
         logic sva_passing_end; // last byte of a msg that goes to the parser
         assign sva_passing_end = s_axis_tvalid && s_axis_tready && (state == PASS_DATA) && (curr_msg_len == 16'd1) && (skip_msgs == 16'd0);
         always_ff @(posedge clk) begin
-            if (!rst_n) begin
+            if (!rst_n || restart) begin
                 sva_passed_any <= '0;
             end
             else if (s_axis_tvalid && s_axis_tready) begin

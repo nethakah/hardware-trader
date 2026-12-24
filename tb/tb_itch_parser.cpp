@@ -1701,6 +1701,55 @@ static void test_full_rate(Vitch_parser *dut){
     check(out + drain_count(dut), 2, "both out");
 }
 
+// software restarted the feed: nothing that was already in here can come out after it
+static void test_restart(Vitch_parser *dut){
+    REQUIRES(dut != nullptr);
+    //
+
+    std::printf("TESTING: a restart empties the parser, wherever its msgs are\n");
+    OrderDelete del;
+    del.stock_locate = 1;
+    del.tracking_num = 1;
+    del.timestamp = 1000;
+    uint8_t msg[ORDER_DELETE_LEN];
+
+    // 3 msgs is as far as it can back up: 2 in the skid buffer and 1 waiting behind it. then a 4th cut at every byte
+    for (int waiting = 0; waiting <= 3; waiting++){
+        for (size_t cut = 0; cut < ORDER_DELETE_LEN; cut++){
+            reset(dut);
+            dut->m_axis_tready = 0;
+            for (int i = 0; i < waiting; i++){
+                del.order_ref_num = 100 + i;
+                build_order_delete(msg, del);
+                send_msg(dut, msg, ORDER_DELETE_LEN);
+            }
+            if (waiting < 3 && cut > 0){
+                send_msg(dut, msg, cut);
+            }
+            dut->s_axis_tvalid = 0;
+            tick(dut);
+            dut->restart = 1;
+            tick(dut);
+            dut->restart = 0;
+            msg_left = 0;
+            dut->m_axis_tready = 1;
+            check(drain_count(dut), 0, "nothing old comes out");
+
+            del.order_ref_num = 900;
+            build_order_delete(msg, del);
+            send_msg(dut, msg, ORDER_DELETE_LEN);
+            if (wait_for_msg(dut) < 0){
+                std::printf("FAILED (the next msg never came out)\n");
+                failures++;
+                return;
+            }
+            check(get_order_ref(dut), 900, "the next msg does");
+            check(drain_count(dut), 1, "once");
+            check(dut->msg_error_count, 0, "and nothing counted as broken");
+        }
+    }
+}
+
 int main(int argc, char** argv){
     // (argument count (words typed), argument vector (words themselves))
     Verilated::commandArgs(argc, argv); // give args to the runtime
@@ -1733,6 +1782,7 @@ int main(int argc, char** argv){
     test_random_stream(dut, 50000, 777, 20, 30, 5); // gappy input + short stalls like the book's normal 4-5 cycles per msg
     test_random_stream(dut, 50000, 2024, 50, 5, 80); // long stalls so the skid fills and the parser has to stop input
     test_random_stream(dut, 5000, 99, 10, 2, 1100); // rare ~1024-cycle stalls like a rescan
+    test_restart(dut);
 
     std::printf("\n%s (Failures: %d)\n",
                 failures ? "FAILED" : "PASSED", failures);

@@ -1,82 +1,70 @@
-# Hardware Trader (Nasdaq)
-An open source Nasdaq trading system on an FPGA (Xilinx ZCU104). Market data goes in, the order book gets rebuilt in hardware, and a preloaded order fires when the book hits the thresholds software set. Every trading decision happens in the fabric.
+**RTL:** SystemVerilog, AXI4-Stream, AXI4-Lite, AXI-DMA, CDC\
+**Protocols:** Nasdaq TotalView-ITCH 5.0, MoldUDP64\
+**Verification:** Verilator, C++, SystemVerilog Assertions, Yosys (formal)\
+**FPGA:** Xilinx ZCU104 (Zynq UltraScale+), Vivado, PYNQ, Python
 
-The goal is 1 trading core with 2 ways to use it:
-- **Direct:** wire to wire over 10G Ethernet, ITCH 5.0 in and OUCH out. Built so a trading firm can wire it into its own Nasdaq connection.
-- **Broker:** trade Nasdaq stocks through a broker's API. For anyone with a ZCU104, a brokerage account and no way to connect to the exchange.
+An open source Nasdaq trading system on an FPGA. It reads the exchange's raw market data, keeps the order book in hardware, and fires an order the moment the price is right. The CPU sets it up and watches, but it's never in the trading path.
 
-Neither mode is done yet. What works today is the core, from raw ITCH packets to the order firing, tested on a full real Nasdaq day. The checklist under Scope has the rest.
+It takes **8 clock cycles** to decide on a new order, from its last byte to our order firing (9 for an execute, cancel or delete, 12 for a replace). That's 33 ns at 240 MHz. The cycles are measured in simulation, and the 240 MHz still needs a new Vivado build, since the last one is from August.
 
-It decides in 8 cycles when the message is a new order (9 for an execute, cancel or delete, 12 for a replace), from its last byte reaching the core clock to the order firing. At 240 MHz, 8 cycles is 33.3 ns. The last Vivado build was in August and the RTL has grown since, so 240 MHz needs a new run.
-
-## How it works
 ![datapath](docs/datapath.png)
 
-Green wires are status (an FSM branches on them), yellow are control (an FSM drives them), black is data.
+The goal is a system anyone can use, in 2 ways:
+- **Direct:** a trading firm wires it into its own Nasdaq connection, ITCH in and OUCH out over 10G Ethernet.
+- **Broker:** anyone with a ZCU104 and a brokerage account trades Nasdaq stocks through the broker's API.
 
-1. Packets come out of DDR4 through an AXI-DMA on a 100 MHz clock.
-2. An async FIFO moves them over to the 240 MHz core clock.
-3. The deframer strips the MoldUDP64 header and checks sequence numbers, so every message gets applied exactly once. A repeated packet (UDP, or A/B feeds) gets dropped, and a gap means lost messages, so it disarms. It marks the last byte of every message for the parser.
-4. The parser turns ITCH bytes into 1 message struct. A message only goes through when its type's length and that boundary agree, so 1 bad byte can only cost 1 message.
-5. The order book tracks every order for 1 symbol. L3 is a hash table of orders (1024 buckets, 4 wide, all 4 checked at once). L2 is a price ladder per side, indexed by tick. L1 is the best bid and ask.
-6. trade_signal fires the preloaded order when price, size and spread are all good and nothing says stop.
-7. top_csr is the register file the ARM cores read and write.
+Neither one is done yet. What works today is the core in the picture, checked against a full real Nasdaq day. The [roadmap](#roadmap) has the rest.
+
+## How it works
+1. **async_fifo** moves packet bytes from the 100 MHz DMA clock to the 240 MHz core clock.
+2. **moldudp_deframer** takes the MoldUDP64 header off and checks the sequence numbers. Repeats get dropped, and missing messages stop trading.
+3. **itch_parser** turns the bytes into messages. One with the wrong length never gets through.
+4. **order_book** tracks every order for 1 stock, the total at each price, and the best bid and ask.
+5. **trade_signal** fires a preloaded order when the price, size and spread are all good.
+6. **top_csr** is how software changes settings, arms it, and reads what's going on.
+
+The deframer, parser and book are state machines. They're drawn out in [docs](docs/README.md).
 
 ## When it won't fire
 Anything uncertain counts as a no:
-- The symbol isn't confirmed trading: no Stock Trading Action (H) saying 'T' yet, or it's halted market-wide (H) or on Nasdaq itself (Operational Halt, h).
-- There was a sequence gap, or a packet or message whose framing broke. Software has to clear the warning and re-arm. It can't arm while one is up, so it can't miss one.
-- The book isn't whole. Either it wasn't there for the day's open (System Event 'S'), so it's missing orders, or it lost one since (an unknown order, a full bucket, or a price the ladder can't hold).
-- The bid is at or above the ask, which means the book is wrong.
-- Software switched to another stock. That wipes the book and disarms, since the trigger price was for the old one.
-- Software just changed the settings. New ones wait until a commit puts them all in use at once, and the commit disarms so they can be checked first.
-- It already fired. Every fire disarms until software clears it and re-arms, until there's a real risk gate.
-
-## FSMs
-
-### moldudp_deframer
-Reads each UDP packet byte by byte, checks its sequence number, and hands every ITCH message inside it to the parser.
-
-![moldudp_deframer FSM](docs/deframer_fsm.png)
-
-- Every arc also needs `tvalid & tready`, and `!tlast` unless it says `tlast`.
-- Dashed arc: the packet ended somewhere it shouldn't, so flag a frame error and start fresh on the next one.
-- `behind`: the packet is older than the one we expect.
-- `old`: we've already seen everything in it.
-- `header_only`: a packet with no messages (a heartbeat).
-- `gap check`: if messages were skipped, count the gap and disarm.
-- `msg done`: that's 1 more message we have, so expect the next one.
-
-### itch_parser
-Reads a message's type byte, fills in its fields one byte at a time, and hands the finished message to the book.
-
-![itch_parser FSM](docs/parser_fsm.png)
-
-- Every arc also needs `tvalid & tready`.
-- `msg_length(tdata)`: how long that type of message is (0 = not a real type).
-- A message only goes to the book if its length and `tlast` line up. If not, `msg_error` disarms.
-
-### order_book
-Applies each message to the book (add, execute, delete, replace) and finds the new best bid and ask.
-
-![order_book FSM](docs/order_book_fsm.png)
-
-- `accept`: a message for our stock just came in (`msg`).
-- `MSG_SYS`: a System Event. 'S' comes right before the day's first order.
-- `ladder`: the price levels on the order's side (bids or asks).
-- `top_leaving`: the best price just emptied, so WALK looks for the next one.
-- `walk_done`: WALK found it, or checked every price.
-- A replace runs twice: delete the old order, then add the new one (`rpl_pending`).
-- Dashed arc: switching stocks wipes the book.
+- The stock is halted, or hasn't been confirmed as trading yet.
+- Messages got lost or came in broken, or the feed restarted. It can't be armed again until software clears the warning, so software can't miss one.
+- The book might be wrong: it wasn't there for the open, it lost an order, or the bid is at or above the ask.
+- Software just switched stocks or changed a setting. New settings all land on the same clock edge, and it has to be armed again after.
+- It already fired. It's 1 order per arm until there's a risk gate.
 
 ## Testing
-- A Verilator testbench per module, plus one end to end from raw packets to a fired order.
-- A C++ reference model of the book, built differently on purpose so they can't share a bug. It gets checked against the RTL after every message on random streams and on a full real Nasdaq day.
-- Formal proof of top_csr: 22 rules that hold for any input, not just the ones a test tried (formal/).
-- SVAs for the rules that should never break (AXI handshakes, no crossed book, never firing when blocked).
-- Every bug fix starts with a test that fails on the old RTL, and then I break the fix on purpose to make sure the test catches it.
+- Every stage has its own testbench, and there's one that runs raw packets all the way to a fired order.
+- The book gets compared to a C++ model after every message, on random streams and on a real Nasdaq day.
+- top_csr is formally proven: 24 rules that hold for any input, not just the ones a test tried.
+- Every bug gets a test that fails first. Then I break the design on purpose to make sure something catches it.
 
-## Scope
+The bugs and how they hid are in [bugs.md](build_logs/bugs.md), and the reasons behind the design are in [journal.md](build_logs/journal.md).
+
+### Quickstart
+You need Verilator 5.
+
+1. Run the whole pipeline, from packets to the order:
+    ```
+    verilator --cc --exe --build -j 0 --assert +define+SIM --top-module top rtl/msg_pkg.sv rtl/skid_buffer.sv rtl/async_fifo.sv rtl/moldudp_deframer.sv rtl/itch_parser.sv rtl/order_book.sv rtl/trade_signal.sv rtl/top_csr.sv rtl/top.sv tb/tb_top.cpp && ./obj_dir/Vtop
+    ```
+    The other testbenches have their command at the top of the file.
+
+2. Run the proof:
+    ```
+    pip install yowasp-yosys
+    python3 formal/prove.py
+    ```
+
+3. (Optional) Replay a real day. Get one from [Nasdaq](https://emi.nasdaq.com/ITCH/Nasdaq%20ITCH/), then follow the top of `tb/replay/replay_rtl.cpp`.
+
+4. (Optional) Build it for the ZCU104 with Vivado 2024.1:
+    ```
+    bash scripts/synth.sh && bash scripts/impl.sh
+    ```
+    Add `fpga/constraints/tick2trade_bd.xdc` to the block design by hand, or the clock crossing has no constraint. Running it on the board is in [sw](sw/README.md).
+
+## Roadmap
 Done:
 - [x] MoldUDP64 deframer with sequence gap detection
 - [x] ITCH 5.0 parser, all 23 message types (7 change the book, H/h gate trading, the rest get skipped)
@@ -95,6 +83,8 @@ Done:
 - [x] Only trades on a book that's been there since the open
 - [x] Settings that change all at once, so it can't fire on half of a new order
 - [x] top_csr proven with formal: AXI-Lite handshakes, settings, arming
+- [x] Packets from another session never mix into the book, and software can restart on the new one
+- [x] Status snapshot, so software reads the whole book from the same moment
 
 Core:
 - [ ] New Vivado build of the current RTL (the last one is from August)
@@ -122,22 +112,5 @@ Scale:
 - [ ] Scatter-gather DMA for a real throughput number
 - [ ] ASIC flow with Genus/Innovus to find PPA in SRAM instead of LUTRAM
 
-## Running it
-Needs Verilator 5 and Vivado 2024.1. Every testbench has its build command at the top, e.g. end to end:
-```
-bash scripts/lint.sh
-rm -rf obj_dir && verilator --cc --exe --build -j 0 --assert +define+SIM --top-module top rtl/msg_pkg.sv rtl/skid_buffer.sv rtl/async_fifo.sv rtl/moldudp_deframer.sv rtl/itch_parser.sv rtl/order_book.sv rtl/trade_signal.sv rtl/top_csr.sv rtl/top.sv tb/tb_top.cpp && ./obj_dir/Vtop
-bash scripts/synth.sh && bash scripts/impl.sh
-```
-The block design needs fpga/constraints/tick2trade_bd.xdc added by hand, since create_bd.tcl doesn't carry it (without it there's no CDC constraint). Board setup is in sw/README.md. Design choices are in build_logs/journal.md and bugs in build_logs/bugs.md.
-
-## Layout
-- rtl/ is the design, one module per file.
-- tb/ has the testbenches and the reference model, and tb/replay/ runs real Nasdaq days.
-- formal/ has the proofs. `pip install yowasp-yosys`, then `python3 formal/prove.py`.
-- fpga/ has constraints and the Vivado scripts.
-- sw/ is the board side (PYNQ driver, packet generator).
-- docs/ is the diagrams.
-
 ## License
-Apache 2.0, see LICENSE. Copyright 2026 Nethaka Haldo.
+Apache 2.0. Copyright 2026 Nethaka Haldo.

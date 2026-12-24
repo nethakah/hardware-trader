@@ -34,11 +34,14 @@ static constexpr uint32_t REG_SYMBOL_STATE = 0x5C;
 
 static constexpr uint32_t REG_BEST_BID_PRICE = 0x20;
 static constexpr uint32_t REG_BEST_ASK_PRICE = 0x28;
+static constexpr uint32_t REG_BEST_ASK_SHARES = 0x2C;
 static constexpr uint32_t REG_PACKET_COUNT = 0x38;
 static constexpr uint32_t REG_MISS_COUNT = 0x40;
 static constexpr uint32_t REG_BEST_BID_SHARES = 0x24;
 static constexpr uint32_t REG_DUP_COUNT = 0x60;
 static constexpr uint32_t REG_MSG_ERROR_COUNT = 0x64;
+static constexpr uint32_t REG_RESTART = 0x68;
+static constexpr uint32_t REG_SNAPSHOT = 0x6C;
 
 static uint64_t sim_time = 0;
 
@@ -219,13 +222,19 @@ static uint32_t axi_read(
     return sample;
 }
 
+// status registers hold what they were at the last snapshot
+static uint32_t read_status(Vtop *dut, uint32_t addr){
+    axi_write(dut, REG_SNAPSHOT, 1);
+    return axi_read(dut, addr);
+}
+
 // software has to wait out the book's clear after a reset or a symbol switch before data can get in
 static void wait_book_ready(Vtop *dut){
     REQUIRES(dut != nullptr);
     //
 
     for (int i = 0; i < 100; i++){
-        if ((axi_read(dut, REG_SYMBOL_STATE) & (1u << 11)) == 0){
+        if ((read_status(dut, REG_SYMBOL_STATE) & (1u << 11)) == 0){
             return;
         }
         for (int t = 0; t < CORE_PERIOD*50; t++){
@@ -486,8 +495,8 @@ static void test_end2end_fire(){
     check(dut->order_price, 1230500, "order has our limit");
     check(dut->order_shares, 100, "order has preloaded size");
 
-    uint32_t decision = axi_read(dut, REG_FIRE_LATENCY);
-    uint32_t ingest = axi_read(dut, REG_PACKET_LATENCY);
+    uint32_t decision = read_status(dut, REG_FIRE_LATENCY);
+    uint32_t ingest = read_status(dut, REG_PACKET_LATENCY);
     std::printf("\ndecision latency: %u cycles (%.1f ns) (pipeline reaction)\n", 
                 (unsigned)decision, decision*3.476);
     std::printf("\ningest latency: %u cycles (%.1f ns) (including 96-byte ingest at testbench's DMA rate)\n", 
@@ -814,7 +823,7 @@ static void test_halts_end2end(){
     build_mold_header(&packet[0], 0, 3);
     push_packet(dut, packet, n);
     check(dut->fire_count, 0, "no H yet, so nothing fires (fail closed)");
-    check(axi_read(dut, REG_SYMBOL_STATE), (1 << 12) | (1 << 10), "no state, not trading, book ok");
+    check(read_status(dut, REG_SYMBOL_STATE), (1 << 12) | (1 << 10), "no state, not trading, book ok");
 
     // 2) seq 3: H 'T', then another ask at the trigger
     n = MOLD_HEADER_LEN;
@@ -845,7 +854,7 @@ static void test_halts_end2end(){
     build_mold_header(&packet[0], 5, 2);
     push_packet(dut, packet, n);
     check(dut->fire_count, 1, "halted, no fire");
-    check(axi_read(dut, REG_SYMBOL_STATE), (1 << 12) | (1 << 10) | 'H', "state 'H', not trading");
+    check(read_status(dut, REG_SYMBOL_STATE), (1 << 12) | (1 << 10) | 'H', "state 'H', not trading");
 
     // 4) seq 7: H 'T' back, but Nasdaq operationally halts it
     n = MOLD_HEADER_LEN;
@@ -864,7 +873,7 @@ static void test_halts_end2end(){
     build_mold_header(&packet[0], 7, 3);
     push_packet(dut, packet, n);
     check(dut->fire_count, 1, "Nasdaq op halt, no fire");
-    check(axi_read(dut, REG_SYMBOL_STATE), (1 << 12) | (1 << 10) | (1 << 8) | 'T', "state 'T' + op halt bit, not trading");
+    check(read_status(dut, REG_SYMBOL_STATE), (1 << 12) | (1 << 10) | (1 << 8) | 'T', "state 'T' + op halt bit, not trading");
 
     // 5) seq 10: Nasdaq lifts it, BX halts it (doesn't matter to us), another ask
     n = MOLD_HEADER_LEN;
@@ -883,7 +892,7 @@ static void test_halts_end2end(){
     build_mold_header(&packet[0], 10, 3);
     push_packet(dut, packet, n);
     check(dut->fire_count, 2, "trading again (BX halt doesn't count), fires");
-    check(axi_read(dut, REG_SYMBOL_STATE), (1 << 12) | (1 << 10) | (1 << 9) | 'T', "state 'T', trading");
+    check(read_status(dut, REG_SYMBOL_STATE), (1 << 12) | (1 << 10) | (1 << 9) | 'T', "state 'T', trading");
 
     check(dut->packet_count, 5, "5 packets");
     check(dut->gap_count, 0, "no gaps");
@@ -1034,9 +1043,9 @@ static void test_book_not_ok_never_fires(){
     n += build_mold_msg(&packet[n], a_msg, ORDER_ADD_LEN);
     build_mold_header(&packet[0], 5, 1);
     push_packet(dut, packet, n);
-    check(axi_read(dut, REG_BEST_ASK_PRICE), 1230400, "the book does show the 123.04 ask");
+    check(read_status(dut, REG_BEST_ASK_PRICE), 1230400, "the book does show the 123.04 ask");
     check(dut->fire_count, 0, "but a book that lost a level doesn't fire");
-    check(axi_read(dut, REG_SYMBOL_STATE), (1 << 12) | (1 << 9) | 'T', "trading, but [10] says the book isn't ok");
+    check(read_status(dut, REG_SYMBOL_STATE), (1 << 12) | (1 << 9) | 'T', "trading, but [10] says the book isn't ok");
     dut->final();
     delete dut;
 
@@ -1196,7 +1205,7 @@ static void test_no_fire_on_emptied_top(){
     n += build_mold_msg(&packet[n], e_msg, ORDER_EXECUTED_LEN);
     build_mold_header(&packet[0], 5, 1);
     push_packet(dut, packet, n);
-    check(axi_read(dut, REG_BEST_BID_PRICE), 1229500, "best bid is 122.95 now");
+    check(read_status(dut, REG_BEST_BID_PRICE), 1229500, "best bid is 122.95 now");
     check(dut->fire_count, 0, "no fire into the bid that's already gone");
 
     dut->final();
@@ -1230,10 +1239,10 @@ static void test_ab_duplicate_end2end(){
     push_packet(dut, packet, n); // A side
     push_packet(dut, packet, n); // B side, same packet
 
-    check(axi_read(dut, REG_BEST_BID_SHARES), 500, "500 at the bid, not 1000");
-    check(axi_read(dut, REG_DUP_COUNT), 1, "1 repeat dropped");
+    check(read_status(dut, REG_BEST_BID_SHARES), 500, "500 at the bid, not 1000");
+    check(read_status(dut, REG_DUP_COUNT), 1, "1 repeat dropped");
     check(dut->gap_count, 0, "not a gap");
-    check((axi_read(dut, REG_SYMBOL_STATE) >> 10) & 1, 1, "book still ok");
+    check((read_status(dut, REG_SYMBOL_STATE) >> 10) & 1, 1, "book still ok");
 
     dut->final();
     delete dut;
@@ -1272,7 +1281,7 @@ static void test_truncated_packet_disarms(){
     build_mold_header(&packet[0], 2, 2);
     push_packet(dut, packet, n - 10); // the 2nd add loses its last 10 bytes
     check(axi_read(dut, REG_CONTROL), 0x12, "disarmed, [4] says broken framing did it");
-    check(axi_read(dut, REG_MSG_ERROR_COUNT), 1, "the cut add was dropped, not parsed");
+    check(read_status(dut, REG_MSG_ERROR_COUNT), 1, "the cut add was dropped, not parsed");
 
     // seq 4: an ask at the trigger would fire if we were still armed
     n = MOLD_HEADER_LEN;
@@ -1283,7 +1292,7 @@ static void test_truncated_packet_disarms(){
     build_mold_header(&packet[0], 4, 1);
     push_packet(dut, packet, n);
     check(dut->fire_count, 0, "no fire after the broken packet");
-    check(axi_read(dut, REG_BEST_ASK_PRICE), 1230500, "the next packet still parsed fine");
+    check(read_status(dut, REG_BEST_ASK_PRICE), 1230500, "the next packet still parsed fine");
     dut->final();
     delete dut;
 
@@ -1297,8 +1306,8 @@ static void test_truncated_packet_disarms(){
     build_mold_header(&packet[0], 2, 1);
     push_packet(dut, packet, n);
     check(axi_read(dut, REG_CONTROL), 0x12, "a bad msg disarms too");
-    check(axi_read(dut, REG_MSG_ERROR_COUNT), 1, "the parser dropped it");
-    check(axi_read(dut, REG_BEST_BID_PRICE), 0, "and it never reached the book");
+    check(read_status(dut, REG_MSG_ERROR_COUNT), 1, "the parser dropped it");
+    check(read_status(dut, REG_BEST_BID_PRICE), 0, "and it never reached the book");
     dut->final();
     delete dut;
 }
@@ -1346,8 +1355,8 @@ static void test_latency_from_the_msg_that_fired(){
     size_t n = trigger_packet(packet, false);
     push_packet(dut, packet, n);
     check(dut->fire_count, 1, "baseline fires");
-    uint32_t fire_base = axi_read(dut, REG_FIRE_LATENCY);
-    uint32_t pkt_base = axi_read(dut, REG_PACKET_LATENCY);
+    uint32_t fire_base = read_status(dut, REG_FIRE_LATENCY);
+    uint32_t pkt_base = read_status(dut, REG_PACKET_LATENCY);
     check(fire_base, 8, "8 cycles from the trigger msg's last byte to the fire (a change here is a latency change)");
     // the packet's first byte came 95 bytes before the trigger's last one, and the DMA side moves 1 byte per its cycle at best
     uint32_t min_spread = (uint32_t)((n - 1) * DMA_PERIOD / CORE_PERIOD);
@@ -1362,7 +1371,7 @@ static void test_latency_from_the_msg_that_fired(){
     n = trigger_packet(packet, true);
     push_packet(dut, packet, n);
     check(dut->fire_count, 1, "fires");
-    check(axi_read(dut, REG_FIRE_LATENCY), fire_base, "bytes after the trigger msg don't change the fire latency");
+    check(read_status(dut, REG_FIRE_LATENCY), fire_base, "bytes after the trigger msg don't change the fire latency");
     dut->final();
     delete dut;
 
@@ -1376,8 +1385,8 @@ static void test_latency_from_the_msg_that_fired(){
     build_mold_header(&hb[0], 4, 0); // heartbeat
     push_packet(dut, hb, MOLD_HEADER_LEN);
     check(dut->fire_count, 1, "fires");
-    check(axi_read(dut, REG_FIRE_LATENCY), fire_base, "fire latency same as alone");
-    check(axi_read(dut, REG_PACKET_LATENCY), pkt_base, "the next packet starting doesn't change the packet latency");
+    check(read_status(dut, REG_FIRE_LATENCY), fire_base, "fire latency same as alone");
+    check(read_status(dut, REG_PACKET_LATENCY), pkt_base, "the next packet starting doesn't change the packet latency");
     dut->final();
     delete dut;
 }
@@ -1438,7 +1447,7 @@ static uint32_t fire_latency_behind_a_walk(bool queued_msg){
     push_packet(dut, packet, n, CORE_PERIOD*1500);
 
     check(dut->fire_count, 1, "fires after the walk");
-    uint32_t latency = axi_read(dut, REG_FIRE_LATENCY);
+    uint32_t latency = read_status(dut, REG_FIRE_LATENCY);
     dut->final();
     delete dut;
     return latency;
@@ -1463,9 +1472,9 @@ static void test_mid_day_start_never_fires(){
     push_trading_state(dut, 1, 'T', false); // no S 'S'
     size_t n = trigger_packet(packet, false);
     push_packet(dut, packet, n);
-    check(axi_read(dut, REG_BEST_ASK_PRICE), 1230500, "the ask is at our trigger");
+    check(read_status(dut, REG_BEST_ASK_PRICE), 1230500, "the ask is at our trigger");
     check(dut->fire_count, 0, "but the book started mid-day");
-    check(axi_read(dut, REG_SYMBOL_STATE), (1 << 9) | 'T', "trading, book not ok [10], didn't see the open [12]");
+    check(read_status(dut, REG_SYMBOL_STATE), (1 << 9) | 'T', "trading, book not ok [10], didn't see the open [12]");
     dut->final();
     delete dut;
 
@@ -1529,7 +1538,7 @@ static uint32_t latency_of(char type){
     build_mold_header(&packet[0], 4, 1);
     push_packet(dut, packet, n);
     check(dut->fire_count, 1, "fires");
-    uint32_t latency = axi_read(dut, REG_FIRE_LATENCY);
+    uint32_t latency = read_status(dut, REG_FIRE_LATENCY);
     dut->final();
     delete dut;
     return latency;
@@ -1610,6 +1619,199 @@ static void test_gap_right_before_arming(){
     delete dut;
 }
 
+static OrderAdd simple_add(uint64_t ref, bool is_buy, uint32_t price, uint32_t shares){
+    OrderAdd msg;
+    msg.stock_locate = 1;
+    msg.tracking_num = 1;
+    msg.timestamp = 1000;
+    msg.order_ref_num = ref;
+    msg.is_buy = is_buy;
+    msg.shares = shares;
+    msg.stock = "AAPL";
+    msg.price = price;
+    return msg;
+}
+
+static size_t append_add(uint8_t *dest, const OrderAdd &msg){
+    uint8_t itch[ORDER_ADD_LEN];
+    build_order_add(itch, msg);
+    return build_mold_msg(dest, itch, ORDER_ADD_LEN);
+}
+
+static size_t append_delete(uint8_t *dest, uint64_t ref){
+    OrderDelete msg;
+    msg.stock_locate = 1;
+    msg.tracking_num = 1;
+    msg.timestamp = 1000;
+    msg.order_ref_num = ref;
+    uint8_t itch[ORDER_DELETE_LEN];
+    build_order_delete(itch, msg);
+    return build_mold_msg(dest, itch, ORDER_DELETE_LEN);
+}
+
+// 1 packet with 1 add in it, from whichever session
+static void push_add(Vtop *dut, char session, uint64_t sequence, const OrderAdd &msg){
+    uint8_t packet[64]; // 20B header + (2+36)B A = 58B
+    size_t n = MOLD_HEADER_LEN + append_add(&packet[MOLD_HEADER_LEN], msg);
+    build_mold_header(&packet[0], sequence, 1);
+    std::memset(&packet[0], session, 10);
+    push_packet(dut, packet, n);
+}
+
+// a new session numbers its msgs from 1 again. they used to get dropped as repeats until the numbers caught up,
+// and then it traded on a book missing all of them
+static void test_new_session(){
+    std::printf("TEST20: a new session never mixes into the old book\n");
+    Vtop *dut = fresh_dut();
+    preload(dut, true, true, 1230500, 100, 100000, 50);
+    push_trading_state(dut, 1, 'T'); // seq 0-1
+    push_add(dut, 'S', 2, simple_add(100, true, 1230000, 500));
+    push_add(dut, 'S', 3, simple_add(200, false, 1240000, 500));
+
+    for (uint64_t seq = 1; seq <= 4; seq++){ // 4 is the one we need next, and it's at our trigger
+        push_add(dut, 'T', seq, simple_add(1000 + seq, false, seq == 4 ? 1230500 : 1239000, 500));
+    }
+    check(dut->fire_count, 0, "doesn't fire on the new session's msgs");
+    check(axi_read(dut, REG_CONTROL), 0x22, "disarmed, [5] says another session did it");
+    check(read_status(dut, REG_DUP_COUNT), 0, "they aren't repeats");
+    check(dut->best_ask_price, 1240000, "the old book didn't change");
+
+    // the old session still works, so 1 stray packet doesn't cost us the book
+    push_add(dut, 'S', 4, simple_add(201, false, 1238000, 500));
+    check(dut->gap_count, 0, "no gap");
+    check(dut->best_ask_price, 1238000, "old session goes on");
+
+    // software moves over: empty book, and nothing trades until the new session's own open and H
+    axi_write(dut, REG_CONTROL, 0x20);
+    axi_write(dut, REG_CONTROL, 0x1);
+    axi_write(dut, REG_RESTART, 1);
+    check(axi_read(dut, REG_CONTROL) & 1, 0, "a restart disarms");
+    wait_book_ready(dut);
+    check(dut->best_ask_price, ASK_EMPTY, "asks wiped");
+    check(dut->best_bid_price, BID_EMPTY, "bids wiped");
+    axi_write(dut, REG_CONTROL, 0x1);
+    push_add(dut, 'T', 5, simple_add(2000, true, 1229000, 500));
+    push_add(dut, 'T', 6, simple_add(2001, false, 1230500, 500));
+    check(dut->fire_count, 0, "didn't see this session's open, no fire");
+    check(axi_read(dut, REG_CONTROL), 0x3, "still armed, the new session is ours now");
+    check(dut->gap_count, 0, "its first packet isn't a gap");
+    check(dut->best_ask_price, 1230500, "its msgs go in the book");
+
+    dut->final();
+    delete dut;
+}
+
+// 600 shares traded on an order that had 100. the book had to be wrong before that msg showed up
+static void test_impossible_execution(){
+    std::printf("TEST21: an execution bigger than its order stops trading\n");
+    Vtop *dut = fresh_dut();
+    preload(dut, true, true, 1230500, 100, 100000, 50);
+    push_trading_state(dut, 1, 'T');
+    push_add(dut, 'S', 2, simple_add(100, true, 1230000, 500));
+    push_add(dut, 'S', 3, simple_add(200, false, 1240000, 100));
+
+    OrderExecuted exc;
+    exc.stock_locate = 1;
+    exc.tracking_num = 1;
+    exc.timestamp = 1000;
+    exc.order_ref_num = 200;
+    exc.shares = 600;
+    exc.match_num = 1;
+    uint8_t itch[ORDER_EXECUTED_LEN];
+    uint8_t packet[64];
+    build_order_executed(itch, exc);
+    size_t n = MOLD_HEADER_LEN + build_mold_msg(&packet[MOLD_HEADER_LEN], itch, ORDER_EXECUTED_LEN);
+    build_mold_header(&packet[0], 4, 1);
+    push_packet(dut, packet, n);
+    check((read_status(dut, REG_SYMBOL_STATE) >> 10) & 1, 0, "book not ok");
+    check(dut->miss_count, 1, "counted as a miss");
+
+    push_add(dut, 'S', 5, simple_add(300, false, 1230500, 500));
+    check(dut->fire_count, 0, "so an ask at our trigger doesn't fire");
+
+    dut->final();
+    delete dut;
+}
+
+// software reads 1 register at a time while the market keeps moving
+static void test_snapshot(){
+    std::printf("TEST22: status reads come from 1 moment\n");
+    Vtop *dut = fresh_dut();
+    preload(dut, false, true, 1230500, 100, 100000, 50);
+    push_trading_state(dut, 1, 'T');
+    push_add(dut, 'S', 2, simple_add(100, true, 1230000, 500));
+    push_add(dut, 'S', 3, simple_add(200, false, 1230500, 300));
+
+    axi_write(dut, REG_SNAPSHOT, 1);
+    uint32_t bid = axi_read(dut, REG_BEST_BID_PRICE);
+
+    // both sides fall 10 cents between 2 reads
+    uint8_t packet[256]; // 20B header + 2*(2+19)B D + 2*(2+36)B A = 138B
+    size_t n = MOLD_HEADER_LEN;
+    n += append_delete(&packet[n], 100);
+    n += append_add(&packet[n], simple_add(101, true, 1229000, 500));
+    n += append_delete(&packet[n], 200);
+    n += append_add(&packet[n], simple_add(201, false, 1229500, 400));
+    build_mold_header(&packet[0], 4, 4);
+    push_packet(dut, packet, n);
+    check(dut->best_ask_price, 1229500, "the market really moved");
+
+    check(bid, 1230000, "bid from the snapshot");
+    check(axi_read(dut, REG_BEST_ASK_PRICE), 1230500, "ask from the same moment, not under the bid");
+    check(axi_read(dut, REG_BEST_ASK_SHARES), 300, "shares too");
+    check(axi_read(dut, REG_PACKET_COUNT), 3, "and the counters");
+    axi_write(dut, REG_SNAPSHOT, 1);
+    check(axi_read(dut, REG_BEST_BID_PRICE), 1229000, "a new snapshot has the new bid");
+    check(axi_read(dut, REG_BEST_ASK_PRICE), 1229500, "and the new ask");
+    check(axi_read(dut, REG_BEST_ASK_SHARES), 400, "and its shares");
+
+    dut->final();
+    delete dut;
+}
+
+// the restart lands while an old packet is still coming in, and pieces of it are in every stage
+static void test_restart_mid_packet(){
+    std::printf("TEST23: a restart partway through a packet, nothing old gets in the new book\n");
+    uint8_t old_packet[256];
+    size_t old_len = MOLD_HEADER_LEN;
+    for (uint64_t k = 0; k < 3; k++){
+        old_len += append_add(&old_packet[old_len], simple_add(500 + k, true, 1230000 + 100*(uint32_t)k, 500));
+    }
+    build_mold_header(&old_packet[0], 2, 3);
+
+    for (size_t at = 1; at < old_len; at++){
+        Vtop *dut = fresh_dut();
+        preload(dut, false, true, 1230500, 100, 100000, 50);
+        push_trading_state(dut, 1, 'T');
+        for (size_t i = 0; i < old_len; i++){
+            if (i == at){
+                axi_write(dut, REG_RESTART, 1);
+            }
+            push_byte(dut, old_packet[i], i == old_len - 1);
+        }
+        dut->s_axis_tvalid = 0;
+        wait_book_ready(dut);
+
+        // the new session, from its open
+        uint8_t packet[128];
+        uint8_t itch[SYSTEM_EVENT_LEN];
+        build_system_event(itch, 'S', 400);
+        size_t n = MOLD_HEADER_LEN + build_mold_msg(&packet[MOLD_HEADER_LEN], itch, SYSTEM_EVENT_LEN);
+        n += append_add(&packet[n], simple_add(1, true, 1000000, 70));
+        build_mold_header(&packet[0], 1, 2);
+        std::memset(&packet[0], 'T', 10);
+        push_packet(dut, packet, n);
+        check(dut->best_bid_price, 1000000, "only the new session's bid");
+        check(dut->best_bid_shares, 70, "and its shares");
+        check((read_status(dut, REG_SYMBOL_STATE) >> 10) & 1, 1, "book ok");
+        check(axi_read(dut, REG_CONTROL), 0x2, "no warnings");
+        push_packet(dut, packet, 0 + n); // the same packet again
+        check(read_status(dut, REG_DUP_COUNT), 1, "the new session's numbers are the ones that count");
+        dut->final();
+        delete dut;
+    }
+}
+
 int main(int argc, char **argv){
     Verilated::commandArgs(argc, argv);
 
@@ -1632,6 +1834,10 @@ int main(int argc, char **argv){
     test_latency_per_type();
     test_half_written_config_never_fires();
     test_gap_right_before_arming();
+    test_new_session();
+    test_impossible_execution();
+    test_snapshot();
+    test_restart_mid_packet();
 
     std::printf("\n%s (Failures: %d)\n",
                 failures ? "FAILED" : "PASSED", failures);

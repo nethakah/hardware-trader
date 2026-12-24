@@ -8,7 +8,7 @@ import numpy, time, os
 CORE_PERIOD_NS = 4.167 # 1/240 MHz
 
 # matching localparams in csr module
-REG_CONTROL = 0x00 # [0] arm, [2] gap [3] fired [4] broken framing. those 3 block arming, write 1 to clear
+REG_CONTROL = 0x00 # [0] arm, [2] gap [3] fired [4] broken framing [5] another session. those 4 block arming, write 1 to clear
 REG_TRIGGER_PRICE = 0x04
 REG_ORDER_SHARES = 0x08
 REG_SPREAD_MAX = 0x0C
@@ -34,6 +34,7 @@ REG_INGEST_LATENCY = 0x58
 REG_SYMBOL_STATE = 0x5C # [7:0] last H state, [8] Nasdaq op halt, [9] allowed to trade, [10] book ok, [11] book clearing, [12] saw the open
 REG_DUP_COUNT = 0x60 # packets dropped as repeats
 REG_MSG_ERROR_COUNT = 0x64 # msgs dropped because their type or length didn't match
+REG_SNAPSHOT = 0x6C # everything from 0x20 to 0x64 reads what it was at the last write here
 
 # program the fpga
 ol = Overlay('tick2trade.bit')
@@ -53,14 +54,16 @@ for reg, value in settings.items():
     csr.write(reg, value)
 csr.write(REG_COMMIT, 1)
 # a new symbol wipes the book first (1024 cycles), nothing gets in until it's done
+csr.write(REG_SNAPSHOT, 1)
 while (csr.read(REG_SYMBOL_STATE) >> 11) & 1:
-    pass
+    csr.write(REG_SNAPSHOT, 1)
 # the commit disarmed, so check what's really in use before arming
 for reg, value in settings.items():
     if csr.read(reg) != value:
         raise SystemExit(f'setting 0x{reg:02x} reads {csr.read(reg)}, wanted {value}, not arming')
 # clear, look, then arm. anything that goes wrong after the look blocks the arm
-csr.write(REG_CONTROL, 0x1C)
+csr.write(REG_CONTROL, 0x3C)
+csr.write(REG_SNAPSHOT, 1)
 if csr.read(REG_GAP_COUNT) or csr.read(REG_MSG_ERROR_COUNT):
     raise SystemExit('lost or broken msgs before we even started, not arming')
 csr.write(REG_CONTROL, 0x1)
@@ -113,6 +116,7 @@ elapsed = time.perf_counter() - start
 
 # extra time since final bytes might still be crossing CDC/draining
 time.sleep(0.05)
+csr.write(REG_SNAPSHOT, 1) # 1 is enough, so every number below is from the same moment
 
 if len(data) > 10000:
     ms = elapsed * 1000

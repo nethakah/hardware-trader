@@ -8,6 +8,7 @@ module itch_parser
 (
     input logic clk,
     input logic rst_n,
+    input logic restart, // 1 cycle pulse from software: throw out whatever's in here
 
     // raw ITCH bytes in
     input logic[7:0] s_axis_tdata,
@@ -246,6 +247,11 @@ module itch_parser
                     end
                 endcase
             end
+
+            if (restart) begin
+                state <= READ_TYPE;
+                fsm_tvalid <= '0;
+            end
         end
     end
 
@@ -253,7 +259,7 @@ module itch_parser
         .DATA_WIDTH ($bits(msg_t))
     ) sb (
         .clk (clk),
-        .rst_n (rst_n),
+        .rst_n (rst_n && !restart),
 
         .s_tdata (fsm_tdata),
         .s_tvalid (fsm_tvalid),
@@ -266,7 +272,7 @@ module itch_parser
 
     `ifdef SIM
         assert property(
-            @(posedge clk) disable iff (!rst_n)
+            @(posedge clk) disable iff (!rst_n || restart)
             (m_axis_tvalid && !m_axis_tready) |=> m_axis_tvalid
         ) else $error("AXI error (tvalid dropped before we accepted from prev cycle handshake)");
         assert property(
@@ -283,7 +289,7 @@ module itch_parser
         ) else $error("message with no recognized type");
         // same AXI rule on the way into the skid buffer (bug-15 lost msgs here)
         assert property(
-            @(posedge clk) disable iff (!rst_n)
+            @(posedge clk) disable iff (!rst_n || restart)
             (fsm_tvalid && !fsm_tready) |=> (fsm_tvalid && $stable(fsm_tdata))
         ) else $error("dropped or changed a msg before the skid buffer took it");
         assert property(

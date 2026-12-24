@@ -44,6 +44,7 @@ module top_csr #(
     output logic[31:0] cfg_spread_max,
     output logic[31:0] cfg_size_min,
     output logic[15:0] cfg_stock_locate,
+    output logic restart, // 1 cycle pulse: drop the old session and its book
 
     // Status in from pipeline
     input logic[31:0] best_bid_price,
@@ -71,11 +72,12 @@ module top_csr #(
     input logic frame_error, // 1 cycle pulse from the deframer or parser, trips the kill switch
     input logic[31:0] dup_count,
     input logic[31:0] msg_error_count,
+    input logic session_error, // 1 cycle pulse from the deframer, trips the kill switch
     input logic order_fire // 1 cycle pulse from trade_signal
 );
 
     // register map
-    localparam logic[5:0] REG_CONTROL = 6'h00; // RW; [0]=armed [1]=R; side in use (1=buy), disarmed by [2]=a gap [3]=a fire [4]=broken framing (write 1 to clear)
+    localparam logic[5:0] REG_CONTROL = 6'h00; // RW; [0]=armed [1]=R; side in use (1=buy), disarmed by [2]=a gap [3]=a fire [4]=broken framing [5]=another session (write 1 to clear)
     localparam logic[5:0] REG_TRIGGER_PRICE = 6'h01; // RW; fire when market hits this
     localparam logic[5:0] REG_ORDER_SHARES = 6'h02; // RW; size of preloaded order
     localparam logic[5:0] REG_SPREAD_MAX = 6'h03; // RW; max spread
@@ -83,6 +85,7 @@ module top_csr #(
     localparam logic[5:0] REG_STOCK_LOCATE = 6'h05; // RW; what symbol
     localparam logic[5:0] REG_SIDE = 6'h06; // RW; [0]=1 is buy
     localparam logic[5:0] REG_COMMIT = 6'h07; // W; [0]=1 puts every setting above in use at once, and disarms
+    // status, 6'h08 to 6'h19: what it was at the last REG_SNAPSHOT write
     localparam logic[5:0] REG_BEST_BID_PRICE = 6'h08; // R;
     localparam logic[5:0] REG_BEST_BID_SHARES = 6'h09; // R;
     localparam logic[5:0] REG_BEST_ASK_PRICE = 6'h0A; // R;
@@ -91,7 +94,7 @@ module top_csr #(
     localparam logic[5:0] REG_FIRE_COUNT = 6'h0D; // R; orders released
     localparam logic[5:0] REG_PACKET_COUNT = 6'h0E; // R; packets deframed
     localparam logic[5:0] REG_GAP_COUNT = 6'h0F; // R; msgs lost to gaps
-    localparam logic[5:0] REG_MISS_COUNT = 6'h10; // R; E/D for an unknown order
+    localparam logic[5:0] REG_MISS_COUNT = 6'h10; // R; msgs for an order we don't have, or for more shares than it has left
     localparam logic[5:0] REG_OVERFLOW_COUNT = 6'h11; // R; L3 bucket full when trying to insert
     localparam logic[5:0] REG_LEVEL_COLLISION = 6'h12; // R; prices the ladder couldn't hold (2 on 1 slot, or not a whole penny)
     localparam logic[5:0] REG_FIRE_LATENCY = 6'h13; // R; cycles, most recent fire
@@ -101,6 +104,8 @@ module top_csr #(
     localparam logic[5:0] REG_SYMBOL_STATE = 6'h17; // R; [7:0]=last H state ('T'/'H'/'P'/'Q', 0 = no H yet) [8]=Nasdaq op halt [9]=allowed to trade [10]=book ok [11]=book clearing [12]=saw the open
     localparam logic[5:0] REG_DUP_COUNT = 6'h18; // R; packets dropped as repeats
     localparam logic[5:0] REG_MSG_ERROR_COUNT = 6'h19; // R; msgs dropped because their type or length didn't match
+    localparam logic[5:0] REG_RESTART = 6'h1A; // W; [0]=1 forgets the session, wipes the book and disarms
+    localparam logic[5:0] REG_SNAPSHOT = 6'h1B; // W; [0]=1 copies every status register at once, so they're all from the same moment
     localparam logic[1:0] RESP_OKAY = 2'b00;
 
     logic[5:0] write_index;
@@ -143,6 +148,29 @@ module top_csr #(
         end
     endfunction
 
+    // software reads 1 register at a time while the market moves, so it could see a bid and an ask that were never there together
+    // same idea as the settings, just going out: copy them all on 1 edge, then read the copy
+    logic[REG_MSG_ERROR_COUNT:REG_BEST_BID_PRICE][31:0] status_now;
+    logic[REG_MSG_ERROR_COUNT:REG_BEST_BID_PRICE][31:0] status_held;
+    assign status_now[REG_BEST_BID_PRICE] = best_bid_price;
+    assign status_now[REG_BEST_BID_SHARES] = best_bid_shares;
+    assign status_now[REG_BEST_ASK_PRICE] = best_ask_price;
+    assign status_now[REG_BEST_ASK_SHARES] = best_ask_shares;
+    assign status_now[REG_SPREAD] = spread;
+    assign status_now[REG_FIRE_COUNT] = fire_count;
+    assign status_now[REG_PACKET_COUNT] = packet_count;
+    assign status_now[REG_GAP_COUNT] = gap_count;
+    assign status_now[REG_MISS_COUNT] = miss_count;
+    assign status_now[REG_OVERFLOW_COUNT] = overflow_count;
+    assign status_now[REG_LEVEL_COLLISION] = level_collision_count;
+    assign status_now[REG_FIRE_LATENCY] = fire_latency_cycles;
+    assign status_now[REG_LATENCY_MIN] = fire_latency_min;
+    assign status_now[REG_LATENCY_MAX] = fire_latency_max;
+    assign status_now[REG_PACKET_LATENCY] = packet_latency_cycles;
+    assign status_now[REG_SYMBOL_STATE] = {19'd0, book_from_open, book_clearing, book_ok, symbol_trading, nasdaq_op_halted, trading_state};
+    assign status_now[REG_DUP_COUNT] = dup_count;
+    assign status_now[REG_MSG_ERROR_COUNT] = msg_error_count;
+
     // why we got disarmed. it can't arm while any of these is up, and arming doesn't clear them
     // (it used to, so one that landed right before the arm write got wiped without software seeing it)
     // software goes: clear, look at the counts, arm. anything after the look blocks the arm
@@ -154,8 +182,11 @@ module top_csr #(
     // msgs lost to broken framing may never show up as a gap
     logic frame_tripped;
 
+    // the feed restarted, so our book is the old session's
+    logic session_tripped;
+
     logic tripped;
-    assign tripped = gap_tripped || fire_tripped || frame_tripped;
+    assign tripped = gap_tripped || fire_tripped || frame_tripped || session_tripped;
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
@@ -182,8 +213,12 @@ module top_csr #(
             gap_tripped <= '0;
             fire_tripped <= '0;
             frame_tripped <= '0;
+            session_tripped <= '0;
+            restart <= '0;
+            status_held <= '0;
         end
         else begin
+            restart <= '0; // pulse
             if (s_axi_awvalid && s_axi_awready) begin
                 aw_held <= 1'b1;
                 aw_index <= write_index;
@@ -202,6 +237,7 @@ module top_csr #(
                             gap_tripped <= gap_tripped && !w_data[2];
                             fire_tripped <= fire_tripped && !w_data[3];
                             frame_tripped <= frame_tripped && !w_data[4];
+                            session_tripped <= session_tripped && !w_data[5];
                         end
                     end
                     REG_TRIGGER_PRICE: begin
@@ -235,6 +271,17 @@ module top_csr #(
                             cfg_armed <= '0; // software reads them back, then arms
                         end
                     end
+                    REG_RESTART: begin
+                        if (w_strb[0] && w_data[0]) begin
+                            restart <= 1'b1;
+                            cfg_armed <= '0;
+                        end
+                    end
+                    REG_SNAPSHOT: begin
+                        if (w_strb[0] && w_data[0]) begin
+                            status_held <= status_now;
+                        end
+                    end
                     default: ;
                 endcase
 
@@ -254,6 +301,10 @@ module top_csr #(
             if (frame_error) begin
                 cfg_armed <= '0;
                 frame_tripped <= 1'b1;
+            end
+            if (session_error) begin
+                cfg_armed <= '0;
+                session_tripped <= 1'b1;
             end
             if (order_fire) begin
                 cfg_armed <= '0;
@@ -281,7 +332,7 @@ module top_csr #(
                 ar_index <= read_index;
                 case (read_index)
                     REG_CONTROL: begin
-                        s_axi_rdata <= {27'd0, frame_tripped, fire_tripped, gap_tripped, cfg_side, cfg_armed};
+                        s_axi_rdata <= {26'd0, session_tripped, frame_tripped, fire_tripped, gap_tripped, cfg_side, cfg_armed};
                     end
                     REG_TRIGGER_PRICE: begin
                         s_axi_rdata <= cfg_trigger_price;
@@ -301,62 +352,8 @@ module top_csr #(
                     REG_SIDE: begin
                         s_axi_rdata <= {31'd0, cfg_side};
                     end
-                    REG_BEST_BID_PRICE: begin
-                        s_axi_rdata <= best_bid_price;
-                    end
-                    REG_BEST_ASK_PRICE: begin
-                        s_axi_rdata <= best_ask_price;
-                    end
-                    REG_BEST_BID_SHARES: begin
-                        s_axi_rdata <= best_bid_shares;
-                    end
-                    REG_BEST_ASK_SHARES: begin
-                        s_axi_rdata <= best_ask_shares;
-                    end
-                    REG_SPREAD: begin
-                        s_axi_rdata <= spread;
-                    end
-                    REG_FIRE_COUNT: begin
-                        s_axi_rdata <= fire_count;
-                    end
-                    REG_PACKET_COUNT: begin
-                        s_axi_rdata <= packet_count;
-                    end
-                    REG_GAP_COUNT: begin
-                        s_axi_rdata <= gap_count;
-                    end
-                    REG_MISS_COUNT: begin
-                        s_axi_rdata <= miss_count;
-                    end
-                    REG_OVERFLOW_COUNT: begin
-                        s_axi_rdata <= overflow_count;
-                    end
-                    REG_LEVEL_COLLISION: begin
-                        s_axi_rdata <= level_collision_count;
-                    end
-                    REG_FIRE_LATENCY: begin
-                        s_axi_rdata <= fire_latency_cycles;
-                    end
-                    REG_LATENCY_MIN: begin
-                        s_axi_rdata <= fire_latency_min;
-                    end
-                    REG_LATENCY_MAX: begin
-                        s_axi_rdata <= fire_latency_max;
-                    end
-                    REG_PACKET_LATENCY: begin
-                        s_axi_rdata <= packet_latency_cycles;
-                    end
-                    REG_DUP_COUNT: begin
-                        s_axi_rdata <= dup_count;
-                    end
-                    REG_MSG_ERROR_COUNT: begin
-                        s_axi_rdata <= msg_error_count;
-                    end
-                    REG_SYMBOL_STATE: begin
-                        s_axi_rdata <= {19'd0, book_from_open, book_clearing, book_ok, symbol_trading, nasdaq_op_halted, trading_state};
-                    end
                     default: begin
-                        s_axi_rdata <= '0;
+                        s_axi_rdata <= (read_index >= REG_BEST_BID_PRICE && read_index <= REG_MSG_ERROR_COUNT) ? status_held[read_index] : '0;
                     end
                 endcase
                 s_axi_rvalid <= 1'b1;
@@ -397,6 +394,14 @@ module top_csr #(
         @(posedge clk) disable iff (!rst_n)
         frame_error |=> !cfg_armed
     ) else $error("broken framing didn't disarm");
+    assert property(
+        @(posedge clk) disable iff (!rst_n)
+        session_error |=> !cfg_armed
+    ) else $error("a packet from another session didn't disarm");
+    assert property(
+        @(posedge clk) disable iff (!rst_n)
+        restart |-> !cfg_armed && $past(write_commit)
+    ) else $error("restarted without a write, or stayed armed through it");
     assert property(
         @(posedge clk) disable iff (!rst_n)
         !$stable(cfg_stock_locate) |-> !cfg_armed

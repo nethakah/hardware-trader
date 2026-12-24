@@ -11,7 +11,7 @@
 // R7 a read after a write's response sees that write
 // R8 only the bytes wstrb marks get written
 // R9 every response is OKAY
-// R10 each status address reads its own input
+// R10 each status address reads its own input, as of the last snapshot
 // R11 writes to read-only or unmapped addresses do nothing, unmapped reads give 0
 // R12 a setting write only changes the staged copy
 // R13 a commit puts all 6 in use on 1 edge
@@ -19,17 +19,20 @@
 // R15 nothing but a commit (or reset) changes what's in use
 // R16 no bits get lost on the way
 // R17 only a control write arms, and only with nothing tripped
-// R18 a gap, fire or framing error disarms and sets its own bit
+// R18 a gap, fire, framing error or packet from another session disarms and sets its own bit
 // R19 it beats an arm in the same cycle
 // R20 only software (or reset) clears those bits
 // R21 reset clears everything
 // R22 even a half finished write or read
+// R23 a restart write disarms and pulses restart for 1 cycle, and nothing else pulses it
+// R24 a snapshot copies every status input on 1 edge, and nothing else (but reset) changes the copy
 
 logic p_valid = 1'b0; // 0 only in the very first cycle
-logic p_rst, p_awfire, p_wfire, p_arfire, p_bvalid, p_bready, p_rvalid, p_rready, p_gap, p_fire, p_frame;
+logic p_rst, p_awfire, p_wfire, p_arfire, p_bvalid, p_bready, p_rvalid, p_rready, p_gap, p_fire, p_frame, p_session;
 logic[5:0] p_awreg;
 logic[31:0] p_wdata, p_rdata, p_want;
 logic[3:0] p_wstrb;
+logic[575:0] p_status; // 18 status registers * 32b
 
 always_ff @(posedge clk) begin
     p_valid <= 1'b1;
@@ -48,8 +51,20 @@ always_ff @(posedge clk) begin
     p_gap <= gap_detected;
     p_fire <= order_fire;
     p_frame <= frame_error;
+    p_session <= session_error;
+    p_status <= f_status;
     p_want <= f_want;
 end
+
+// the status inputs in address order, written out again from the map
+logic[575:0] f_status;
+assign f_status = {
+    msg_error_count, dup_count,
+    19'd0, book_from_open, book_clearing, book_ok, symbol_trading, nasdaq_op_halted, trading_state,
+    packet_latency_cycles, fire_latency_max, fire_latency_min, fire_latency_cycles,
+    level_collision_count, overflow_count, miss_count, gap_count, packet_count, fire_count,
+    spread, best_ask_shares, best_ask_price, best_bid_shares, best_bid_price
+};
 
 // the only assumption: it gets reset before it's used
 always_comb if (!p_valid) assume(!rst_n);
@@ -61,9 +76,10 @@ logic[31:0] q_data, n_data;
 logic[3:0] q_strb, n_strb;
 logic[144:0] q_staged, q_used, n_staged, n_used; // {side, locate, size, spread, shares, price}
 logic q_armed, n_armed;
-logic[2:0] q_trips, n_trips; // {framing, fire, gap}
+logic[3:0] q_trips, n_trips; // {session, framing, fire, gap}
+logic[575:0] q_held, n_held; // status at the last snapshot
 logic[31:0] f_mask, f_bits;
-logic f_done, f_ctrl, f_commit, f_arm_try;
+logic f_done, f_ctrl, f_commit, f_arm_try, f_restart, f_snapshot;
 
 always_comb begin
     f_done = s_axi_bvalid && (!p_bvalid || p_bready); // a new response, so a write just took effect
@@ -72,6 +88,9 @@ always_comb begin
     f_ctrl = f_done && q_reg == 6'd0 && q_strb[0];
     f_commit = f_done && q_reg == 6'd7 && f_bits[0];
     f_arm_try = f_ctrl && q_data[0];
+    f_restart = f_done && q_reg == 6'd26 && f_bits[0];
+    f_snapshot = f_done && q_reg == 6'd27 && f_bits[0];
+    n_held = f_snapshot ? p_status : q_held;
 
     n_staged = q_staged;
     n_used = q_used;
@@ -93,11 +112,12 @@ always_comb begin
         n_armed = 1'b0;
     end
     if (f_ctrl) begin
-        n_armed = q_data[0] && q_trips == 3'd0;
-        n_trips = q_trips & ~q_data[4:2];
+        n_armed = q_data[0] && q_trips == 4'd0;
+        n_trips = q_trips & ~q_data[5:2];
     end
-    n_trips = n_trips | {p_frame, p_fire, p_gap};
-    if (p_frame || p_fire || p_gap) n_armed = 1'b0;
+    if (f_restart) n_armed = 1'b0;
+    n_trips = n_trips | {p_session, p_frame, p_fire, p_gap};
+    if (p_session || p_frame || p_fire || p_gap) n_armed = 1'b0;
 
     n_afull = (q_afull && !f_done) || p_awfire;
     n_wfull = (q_wfull && !f_done) || p_wfire;
@@ -109,52 +129,39 @@ always_comb begin
         {n_afull, n_wfull, n_armed, n_trips} = '0;
         n_staged = '0;
         n_used = '0;
+        n_held = '0;
     end
 end
 
 always_ff @(posedge clk) begin
     {q_afull, q_wfull, q_reg, q_data, q_strb} <= {n_afull, n_wfull, n_reg, n_data, n_strb};
     {q_staged, q_used, q_armed, q_trips} <= {n_staged, n_used, n_armed, n_trips};
+    q_held <= n_held;
 end
 
 // what a read accepted this cycle has to come back with
 logic[31:0] f_want;
 always_comb begin
     case (s_axi_araddr[7:2])
-        6'd0: f_want = {27'd0, n_trips, n_used[144], n_armed};
+        6'd0: f_want = {26'd0, n_trips, n_used[144], n_armed};
         6'd1: f_want = n_used[31:0];
         6'd2: f_want = n_used[63:32];
         6'd3: f_want = n_used[95:64];
         6'd4: f_want = n_used[127:96];
         6'd5: f_want = {16'd0, n_used[143:128]};
         6'd6: f_want = {31'd0, n_used[144]};
-        6'd8: f_want = best_bid_price;
-        6'd9: f_want = best_bid_shares;
-        6'd10: f_want = best_ask_price;
-        6'd11: f_want = best_ask_shares;
-        6'd12: f_want = spread;
-        6'd13: f_want = fire_count;
-        6'd14: f_want = packet_count;
-        6'd15: f_want = gap_count;
-        6'd16: f_want = miss_count;
-        6'd17: f_want = overflow_count;
-        6'd18: f_want = level_collision_count;
-        6'd19: f_want = fire_latency_cycles;
-        6'd20: f_want = fire_latency_min;
-        6'd21: f_want = fire_latency_max;
-        6'd22: f_want = packet_latency_cycles;
-        6'd23: f_want = {19'd0, book_from_open, book_clearing, book_ok, symbol_trading, nasdaq_op_halted, trading_state};
-        6'd24: f_want = dup_count;
-        6'd25: f_want = msg_error_count;
         default: f_want = 32'd0;
     endcase
+    for (int i = 0; i < 18; i++) begin
+        if (s_axi_araddr[7:2] == 6'(8 + i)) f_want = n_held[32*i +: 32];
+    end
 end
 
 always_comb if (p_valid) begin
     if (p_rst) begin
         // R21, R22: reset clears everything, half done transactions included
         assert(!s_axi_bvalid && !s_axi_rvalid && s_axi_awready && s_axi_wready && s_axi_arready);
-        assert(!cfg_armed && {cfg_side, cfg_stock_locate, cfg_size_min, cfg_spread_max, cfg_order_shares, cfg_trigger_price} == '0);
+        assert(!cfg_armed && !restart && {cfg_side, cfg_stock_locate, cfg_size_min, cfg_spread_max, cfg_order_shares, cfg_trigger_price} == '0);
     end
     else begin
         // R1: held until taken
@@ -182,14 +189,18 @@ always_comb if (p_valid) begin
     if (n_used != q_used && !p_rst) assert(f_commit && !cfg_armed);
     // R17 to R20
     assert(cfg_armed == n_armed);
-    if (cfg_armed) assert(n_trips == 3'd0);
-    if (cfg_armed && !q_armed) assert(f_arm_try && q_trips == 3'd0);
-    if ((p_gap || p_fire || p_frame) && !p_rst) assert(!cfg_armed);
+    if (cfg_armed) assert(n_trips == 4'd0);
+    if (cfg_armed && !q_armed) assert(f_arm_try && q_trips == 4'd0);
+    if ((p_gap || p_fire || p_frame || p_session) && !p_rst) assert(!cfg_armed);
+    // R23. R24 is in f_want, since a read is the only way to see the copy
+    assert(restart == (f_restart && !p_rst));
+    if (restart) assert(!cfg_armed);
 end
 
 // not rules. they tie the model to the registers inside, so induction doesn't start from a state that can't happen
 always_comb if (p_valid) begin
-    assert({frame_tripped, fire_tripped, gap_tripped} == n_trips);
+    assert(status_held == n_held);
+    assert({session_tripped, frame_tripped, fire_tripped, gap_tripped} == n_trips);
     assert({shadow_side, shadow_stock_locate, shadow_size_min, shadow_spread_max, shadow_order_shares, shadow_trigger_price} == n_staged);
     assert(aw_held == n_afull && w_held == n_wfull);
     if (n_afull) assert(aw_index == n_reg);
@@ -198,13 +209,16 @@ end
 
 `ifdef COVER
 // each of these gets asserted as impossible, so the counterexample shows it can happen
-logic[11:0] f_cov;
-assign f_cov = {12{p_valid && !p_rst}} & {
+logic[14:0] f_cov;
+assign f_cov = {15{p_valid && !p_rst}} & {
+    p_arfire && q_held != n_held && p_want != 32'd0, // 14 R24 a read on the same edge as a snapshot
+    f_restart && q_armed, // 13 R23 restart while armed
+    p_session && q_armed, // 12 R18 another session while armed
     p_awfire && q_wfull, // 11 R3 data first
     f_ctrl && (q_strb != 4'hF), // 10 R8 partial write
-    f_arm_try && q_trips != 3'd0 && !cfg_armed, // 9 R20 arm refused
-    f_ctrl && (q_trips & q_data[4:2]) != 3'd0 && n_trips == 3'd0, // 8 R20 clear
-    f_arm_try && q_trips == 3'd0 && p_gap, // 7 R19 gap beats an arm
+    f_arm_try && q_trips != 4'd0 && !cfg_armed, // 9 R20 arm refused
+    f_ctrl && (q_trips & q_data[5:2]) != 4'd0 && n_trips == 4'd0, // 8 R20 clear
+    f_arm_try && q_trips == 4'd0 && p_gap, // 7 R19 gap beats an arm
     q_armed && p_fire && p_gap && p_frame, // 6 R18 all 3 at once
     f_commit && q_armed && n_used != q_used, // 5 R14 commit while armed
     p_bvalid && !p_bready && q_afull && q_wfull, // 4 a 2nd write waiting on a stuck response

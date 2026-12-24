@@ -77,6 +77,7 @@ module top
     logic[15:0] cfg_stock_locate;
     logic[31:0] cfg_spread_max;
     logic[31:0] cfg_size_min;
+    logic restart;
 
     // fifo to deframer (core_clk domain)
     logic[INGRESS_WIDTH-1:0] fifo_data;
@@ -97,6 +98,7 @@ module top
     logic[31:0] msg_ingress_cycle;
     logic[31:0] msg_packet_cycle;
     logic deframer_frame_error;
+    logic session_error;
     logic[31:0] dup_count;
     logic parser_msg_error;
     logic[31:0] msg_error_count;
@@ -192,6 +194,7 @@ module top
         .cfg_spread_max(cfg_spread_max),
         .cfg_size_min(cfg_size_min),
         .cfg_stock_locate(cfg_stock_locate),
+        .restart(restart),
 
         // in (status signals from pipeline)
         .best_bid_price(book_bid_price),
@@ -219,6 +222,7 @@ module top
         .frame_error(deframer_frame_error || parser_msg_error),
         .dup_count(dup_count),
         .msg_error_count(msg_error_count),
+        .session_error(session_error),
         .order_fire(order_fire)
     );
 
@@ -263,6 +267,7 @@ module top
     moldudp_deframer u_deframer(
         .clk(core_clk),
         .rst_n(core_rst_n),
+        .restart(restart),
 
         // in (raw packet bytes from FIFO)
         .s_axis_tdata(deframer_in_tdata),
@@ -287,6 +292,7 @@ module top
         .packet_error(packet_error),
         .packet_count(packet_count),
         .frame_error(deframer_frame_error),
+        .session_error(session_error),
         .dup_count(dup_count)
     );
 
@@ -296,6 +302,7 @@ module top
     itch_parser u_parser(
         .clk(core_clk),
         .rst_n(core_rst_n),
+        .restart(restart),
 
         // in (itch bytes from deframer)
         .s_axis_tdata(deframer_tdata),
@@ -321,6 +328,7 @@ module top
     order_book u_book(
         .clk(core_clk),
         .rst_n(core_rst_n),
+        .restart(restart),
 
         // in (decoded msgs from parser)
         .cfg_stock_locate(cfg_stock_locate),

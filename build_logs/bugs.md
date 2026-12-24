@@ -177,3 +177,11 @@ Linting: `verilator --lint-only -Wall --top-module modulename rtl/msg_pkg.sv rtl
 ### bug-32: Byte enables were ignored
 - Symptom: none, run.py always writes all 4 bytes. AXI-Lite says a byte only gets written if its `wstrb` bit is 1, so anything writing 1 or 2 bytes would've overwritten the rest of a setting with whatever was on the bus.
 - Fix: settings merge byte by byte. Control, side and commit only care about bit 0, so they need byte 0.
+
+### bug-33: A new session mixed into the old book
+- Symptom: none in the tests, found checking what the deframer does with the session id (it threw it away). Every packet names its session, and a new one can number its msgs from 1 again. We dropped those as repeats until the numbers caught up to where the old session was, then took the next one like nothing happened. In the test it lost 3 msgs with no gap and no warning, and fired.
+- Fix: the first packet's session gets stored, and a packet from any other one gets dropped, disarms, and sets its own warning bit. Software moves over by writing REG_RESTART, which forgets the session and wipes the book.
+
+### bug-34: An impossible execution didn't stop trading
+- Symptom: an order has 100 shares, a msg says 600 of them traded, and we deleted the order and kept going. That can't happen unless our copy of the order was already wrong, so the rest of the book can't be trusted either.
+- Fix: taking more shares than an order has (execute or cancel) counts as a miss and drops `book_ok`. On the real day this never happens (0 in 268.7 million msgs), so it won't stop trading for no reason.

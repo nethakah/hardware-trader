@@ -10,6 +10,7 @@ module order_book
 (
     input logic clk,
     input logic rst_n,
+    input logic restart, // 1 cycle pulse from software: start over with an empty book
 
     // slave - parsed msgs incoming from itch_parser.sv
     input msg_t s_axis_tdata,
@@ -40,11 +41,11 @@ module order_book
     // saw S 'S', which comes right before the day's 1st order
     // an H 'T' can't stand in for it, since one also comes whenever a halt lifts
     output logic book_from_open,
-    output logic book_clearing, // wiping itself after a reset or symbol switch, takes no msgs until it's done
+    output logic book_clearing, // wiping itself after a reset, restart or symbol switch, takes no msgs until it's done
 
     // status updates
     output logic[31:0] overflow_count, // no free slot in bucket to Add
-    output logic[31:0] miss_count, // executed/del referenced an order not in the book
+    output logic[31:0] miss_count, // msgs for an order we don't have, or for more shares than it has left
     output logic [31:0] level_collision_count // slot taken by another price, or not a whole penny
 );
     logic[31:0] top_bid_price;
@@ -94,8 +95,10 @@ module order_book
 
     assign symbol_trading = (trading_state == "T") && !nasdaq_op_halted;
 
-    // to catch a symbol switch
+    // a symbol switch or a restart, either way everything in here is for something else now
     logic[15:0] prev_stock_locate;
+    logic start_over;
+    assign start_over = (cfg_stock_locate != prev_stock_locate) || restart;
 
     // HI between a U's 2 halves (old order out, new one not in yet)
     logic rpl_pending;
@@ -200,12 +203,12 @@ module order_book
         end
     end
 
-    // 1 msg at a time, and none in the cycle a symbol switch starts a CLEAR
-    assign s_axis_tready = (state == IDLE) && (cfg_stock_locate == prev_stock_locate);
+    // 1 msg at a time, and none in the cycle a CLEAR gets started
+    assign s_axis_tready = (state == IDLE) && !start_over;
 
     // a reset doesn't touch the memories, so CLEAR zeroes them (1024 cycles, with upstream held off)
     // it counts in curr_bucket and curr_level so each memory keeps 1 write address (LUTRAM has 1 write port, and that's the longest path)
-    assign book_clearing = (state == CLEAR) || (cfg_stock_locate != prev_stock_locate);
+    assign book_clearing = (state == CLEAR) || start_over;
     if (NUM_BUCKETS != NUM_LEVELS) begin : g_clear_needs_same_depth
         $error("CLEAR walks the buckets and ladders together, so they need the same depth");
     end
@@ -284,9 +287,9 @@ module order_book
         else begin
             book_valid <= '0; // 1 cycle pulse
 
-            // new symbol, so it's blocked until its own H
+            // blocked until the new symbol's (or new session's) own H
             prev_stock_locate <= cfg_stock_locate;
-            if (cfg_stock_locate != prev_stock_locate) begin
+            if (start_over) begin
                 trading_state <= '0;
                 nasdaq_op_halted <= '0;
             end
@@ -351,6 +354,12 @@ module order_book
                             // partial fill
                             shares_removed <= curr_msg.shares;
                             order_left <= '0;
+                        end
+
+                        // can't trade or cancel shares that aren't there, so our copy of this order was already wrong
+                        if ((curr_msg.msg_type == MSG_EXC || curr_msg.msg_type == MSG_CXL) && curr_msg.shares > bucket_data[match_index].shares) begin
+                            miss_count <= miss_count + 32'd1;
+                            book_lost <= 1'b1;
                         end
                         state <= READ_LEVEL;
                     end
@@ -628,9 +637,8 @@ module order_book
                 end
             endcase
 
-            // symbol switch: start over with an empty book
             // after the case, so it beats whatever that state was doing
-            if (cfg_stock_locate != prev_stock_locate) begin
+            if (start_over) begin
                 state <= CLEAR;
                 curr_bucket <= '0;
                 curr_level <= '0;
@@ -693,7 +701,7 @@ module order_book
         ) else $error("miss_count decremented somehow");
         assert property(
             @(posedge clk) disable iff (!rst_n)
-            (book_lost && cfg_stock_locate == prev_stock_locate) |=> book_lost
+            (book_lost && !start_over) |=> book_lost
         ) else $error("a lost order was forgotten without the book being cleared");
         assert property(
             @(posedge clk) disable iff (!rst_n)
@@ -736,7 +744,7 @@ module order_book
         ) else $error("CLEAR skipped an address");
         assert property(
             @(posedge clk) disable iff (!rst_n)
-            ($past(state) == CLEAR && state != CLEAR && $past(cfg_stock_locate) == $past(prev_stock_locate))
+            ($past(state) == CLEAR && state != CLEAR && !$past(start_over))
                 |-> $past(curr_level) == LEVEL_ADDR_WIDTH'(NUM_LEVELS-1)
         ) else $error("CLEAR left before wiping every address");
     `endif

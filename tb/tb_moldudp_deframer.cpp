@@ -746,6 +746,97 @@ static void test_truncated_counts_as_missing(){
     delete dut;
 }
 
+// sequence numbers only mean something inside 1 session
+static void test_other_session(){
+    std::printf("TESTING: packets from another session get dropped, whichever byte of it is different\n");
+    uint8_t out[8192], p[256];
+    for (int byte = 0; byte < 10; byte++){
+        Vmoldudp_deframer *dut = new Vmoldudp_deframer;
+        reset(dut);
+        size_t out_len = 0;
+        uint64_t ref = 100;
+        int errors = 0;
+        // ours, theirs (the next number we need), theirs again as a heartbeat, ours
+        for (int k = 0; k < 4; k++){
+            bool theirs = k == 1 || k == 2;
+            int msgs = k == 2 ? 0 : 1;
+            size_t n = build_d_packet(p, k == 0 ? 7 : 8, msgs, &ref, msgs);
+            if (theirs){
+                p[byte] ^= 0x01;
+            }
+            for (size_t i = 0; i < n; i++){
+                feed_byte(dut, p[i], i == n - 1, out, &out_len);
+                errors += dut->session_error;
+            }
+            ref++;
+        }
+        drain(dut, out, &out_len);
+        check(errors, 2, "1 session_error for each of theirs");
+        check(out_len, 2*ORDER_DELETE_LEN, "only ours came out");
+        check(out_ref(out, 0), 100, "the first");
+        check(out_ref(out, 1), 103, "and the next one, not theirs");
+        check(dut->gap_count, 0, "no gap");
+        check(dut->dup_count, 0, "not a repeat");
+        check(frame_errors, 0, "nothing wrong with the framing");
+        dut->final();
+        delete dut;
+    }
+}
+
+// restart can land on any byte of an old packet, with the parser taking bytes or not
+static void test_restart_anywhere(){
+    std::printf("TESTING: after a restart nothing from the old session comes out\n");
+    uint8_t old_packet[256], new_packet[256];
+    uint64_t old_refs[2] = {100, 101};
+    uint64_t new_refs[2] = {500, 501};
+    size_t old_len = build_d_packet(old_packet, 9000, 2, old_refs, 2);
+    size_t new_len = build_d_packet(new_packet, 1, 2, new_refs, 2);
+    std::memset(new_packet, 'T', 10);
+    for (int stalled = 0; stalled < 2; stalled++){
+        for (size_t at = 0; at <= old_len; at++){ // at = old_len: between the 2 packets
+            Vmoldudp_deframer *dut = new Vmoldudp_deframer;
+            reset(dut);
+            uint8_t out[8192];
+            size_t out_len = 0;
+            for (size_t i = 0; i < old_len; i++){
+                if (i == at){
+                    dut->restart = 1; // for the cycle this byte goes in
+                    dut->m_axis_tready = !stalled;
+                    dut->s_axis_tdata = old_packet[i];
+                    dut->s_axis_tlast = i == old_len - 1;
+                    dut->s_axis_tvalid = 1;
+                    dut->eval();
+                    bool taken = dut->s_axis_tready;
+                    tick(dut);
+                    dut->restart = 0;
+                    dut->m_axis_tready = 1;
+                    out_len = 0; // only what comes out from here on counts
+                    if (taken){
+                        continue;
+                    }
+                }
+                feed_byte(dut, old_packet[i], i == old_len - 1, out, &out_len);
+            }
+            if (at == old_len){
+                drain(dut, out, &out_len);
+                dut->restart = 1;
+                tick(dut);
+                dut->restart = 0;
+                out_len = 0;
+            }
+            // when the byte with the restart was the packet's last one and didn't get taken, that byte is all that's left of the packet
+            feed_bytes(dut, new_packet, new_len, out, &out_len);
+            drain(dut, out, &out_len);
+            check(out_len, 2*ORDER_DELETE_LEN, "only the new session's 2 msgs");
+            check(out_ref(out, 0), 500, "its first");
+            check(out_ref(out, 1), 501, "its second");
+            check(dut->gap_count, 0, "going from 9000 to 1 isn't a gap");
+            dut->final();
+            delete dut;
+        }
+    }
+}
+
 int main(int argc, char **argv){
     Verilated::commandArgs(argc, argv);
     Vmoldudp_deframer *dut = new Vmoldudp_deframer;
@@ -768,6 +859,8 @@ int main(int argc, char **argv){
     test_msg_tlast(dut);
     test_full_rate(dut);
     test_truncated_counts_as_missing();
+    test_other_session();
+    test_restart_anywhere();
 
     std::printf("\n%s (Failures: %d)\n",
                 failures ? "FAILED" : "PASSED", failures);

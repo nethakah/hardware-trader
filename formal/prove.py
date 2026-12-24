@@ -12,6 +12,7 @@ SITUATIONS = [ # same order as f_cov, bit 0 first
     'armed with real settings', 'read and write landing together', 'write past a stuck read', 'read past a stuck write response',
     'a 2nd write waiting on a stuck response', 'commit while armed', 'gap, fire and framing at once', 'gap beats an arm',
     'clearing a trip', 'arm refused', 'partial write', 'data before address',
+    'another session while armed', 'restart while armed', 'a read on the same edge as a snapshot',
 ]
 
 def solve(rtl, rules, define='', induction=True):

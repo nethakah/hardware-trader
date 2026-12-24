@@ -517,3 +517,15 @@ source fpga/scripts/create_bd.tcl
 - What it doesn't cover: timing, the clock crossings around it, or software doing things in the wrong order.
 - 24 deliberate breaks. The random test catches all 24, and so do the 22 rules on their own in formal, each with a real run from reset in 8 cycles or less.
 - The random reset also turned up an SVA of mine that complained when a reset cleared the settings. The check was wrong, not the RTL.
+
+### log-83: Sessions, restart and a status snapshot (2026-12-23)
+- Another session's packets get dropped instead of switching over to it automatically. 1 stray packet would wipe a good book, and switching fast doesn't help anyway, since an empty book can't trade until it sees an open or gets a snapshot (GLIMPSE).
+- The compare is 1 byte at a time as the header comes in, so it adds no latency. It costs 80 flops for the stored session.
+- A restart has to empty every stage on the same clock edge. If only the book got wiped, old msgs still in the parser would land in the new book after. The deframer also drops the rest of whatever packet it's in, or it'd read the middle of it as a header.
+- The snapshot is the shadow registers going the other way: 1 write copies all 18 status registers on 1 edge, and reads come from the copy. In the test, reading them live gave a bid of 123.00 and an ask of 122.95, which was never the market.
+- Rejected for the snapshot: freezing the rest when software reads the bid (a read shouldn't change anything), and an update counter to retry on (a busy symbol could keep it retrying).
+- REG_CONTROL stays live, since a trip can't wait for a snapshot.
+- Status reads 0 until the first snapshot, so run.py has to be the new one with this build.
+- top_csr has 2 new rules, R23 (restart) and R24 (snapshot), and R10 and R18 changed to match. All 24 are proven.
+- 31 new deliberate breaks, 30 caught the first time. The miss was a restart while the parser is backed up 3 msgs deep, and test_restart covers that now.
+- Real day again: VALX matches all day at 1 and at 50 msgs per packet.

@@ -76,9 +76,13 @@ class BookModel{
         }
 
         // shared by E, C and X: take shares off an order, remove it once nothing is left
-        // (asking for more than what's left just clears the order)
+        // (asking for more than what's left can't really happen, so it counts as a miss, and it still clears the order)
         void reduce_order(std::map<uint64_t, Order>::iterator i, uint32_t shares){
             Order &o = i->second; // value half of key,value pair
+
+            if (shares > o.shares){
+                miss_count++;
+            }
 
             if (shares >= o.shares){
                 remove_from_level(o.is_buy, o.price, o.shares, true);

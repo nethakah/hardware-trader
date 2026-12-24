@@ -1348,6 +1348,77 @@ static void test_off_tick_price_drops_book_ok(){
     delete dut;
 }
 
+// more shares traded or cancelled than the order has can't happen, so something got lost before it
+static void test_too_many_shares_drops_book_ok(){
+    std::printf("TEST43: taking more shares than an order has drops book_ok\n");
+    for (uint8_t type : {MSG_EXC, MSG_CXL}){
+        Vorder_book *dut = fresh_dut();
+        push_msg(dut, MSG_ADD, false, 1, 100, 500, 1230000);
+        push_msg(dut, MSG_ADD, false, 1, 101, 500, 1230100);
+        push_msg(dut, type, false, 1, 100, 499, 0);
+        check(dut->book_ok, 1, "1 share left is fine");
+        push_msg(dut, type, false, 1, 100, 1, 0);
+        check(dut->book_ok, 1, "exactly all of them is fine");
+        push_msg(dut, type, false, 1, 101, 501, 0);
+        check(dut->book_ok, 0, "1 too many isn't");
+        check(dut->miss_count, 1, "counted as a miss");
+        dut->final();
+        delete dut;
+    }
+}
+
+// a restart can land in any state, a replace halfway through or a WALK included
+static void test_restart_anywhere(){
+    std::printf("TEST44: a restart on any cycle leaves an empty book\n");
+    int cycles = 0;
+    bool done = false;
+    while (!done){
+        Vorder_book *dut = fresh_dut();
+        push_msg(dut, MSG_ADD, true, 1, 100, 500, 1230000);
+        push_msg(dut, MSG_ADD, true, 1, 101, 300, 1229000); // 10 ticks down, so taking 100 away has to WALK
+        push_msg(dut, MSG_ADD, false, 1, 200, 300, 1231000);
+        push_trading_action(dut, 1, 'T');
+        // hand it a replace of the top bid, then the restart some cycles later
+        setup_msg(dut, MSG_RPL, false, 1, 100, 700, 1228000);
+        dut->s_axis_tdata[12] = 102; // the new ref
+        dut->s_axis_tvalid = 1;
+        tick(dut);
+        dut->s_axis_tvalid = 0;
+        for (int i = 0; i < cycles; i++){
+            tick(dut);
+        }
+        dut->eval();
+        done = dut->s_axis_tready; // it had finished, so every state got its turn
+        dut->restart = 1;
+        dut->eval();
+        check(dut->s_axis_tready, 0, "takes nothing on that cycle");
+        check(dut->book_clearing, 1, "says it's clearing right away");
+        tick(dut);
+        dut->restart = 0;
+        for (int i = 0; i < 1100 && (dut->eval(), dut->book_clearing); i++){ // 1024 addresses
+            check(dut->book_valid, 0, "publishes nothing");
+            tick(dut);
+        }
+        check(dut->best_bid_price, BID_EMPTY, "no bids");
+        check(dut->best_ask_price, ASK_EMPTY, "no asks");
+        check(dut->symbol_trading, 0, "blocked until the next H");
+        check(dut->book_ok, 0, "and the next open");
+        push_system_event(dut, 'S');
+        check(dut->book_ok, 1, "ok after the open");
+        for (uint64_t ref : {100, 101, 102, 200}){
+            uint32_t before = dut->miss_count;
+            push_msg(dut, MSG_DEL, false, 1, ref, 0, 0);
+            check(dut->miss_count, before + 1, "none of the old orders are left");
+        }
+        push_msg(dut, MSG_ADD, true, 1, 300, 70, 1229000);
+        check(dut->best_bid_shares, 70, "and none of their shares");
+        cycles++;
+        dut->final();
+        delete dut;
+    }
+    check(cycles > 10, 1, "went through the replace and its WALK");
+}
+
 int main(int argc, char **argv){
     Verilated::commandArgs(argc, argv);
 
@@ -1395,6 +1466,8 @@ int main(int argc, char **argv){
     test_symbol_switch_clears_book();
     test_book_needs_the_open();
     test_off_tick_price_drops_book_ok();
+    test_too_many_shares_drops_book_ok();
+    test_restart_anywhere();
 
     std::printf("\n%s (Failures: %d)\n",
                 failures ? "FAILED" : "PASSED", failures);
