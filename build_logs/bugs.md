@@ -185,3 +185,7 @@ Linting: `verilator --lint-only -Wall --top-module modulename rtl/msg_pkg.sv rtl
 ### bug-34: An impossible execution didn't stop trading
 - Symptom: an order has 100 shares, a msg says 600 of them traded, and we deleted the order and kept going. That can't happen unless our copy of the order was already wrong, so the rest of the book can't be trusted either.
 - Fix: taking more shares than an order has (execute or cancel) counts as a miss and drops `book_ok`. On the real day this never happens (0 in 268.7 million msgs), so it won't stop trading for no reason.
+
+### bug-35: Could send an order for 0 shares
+- Symptom: none in the tests, found writing the rules for trade_signal. The order size is 0 after a reset, so if software arms without setting it, the first good market fires an order for nothing.
+- Fix: a size of 0 never fires.

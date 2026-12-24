@@ -529,3 +529,10 @@ source fpga/scripts/create_bd.tcl
 - top_csr has 2 new rules, R23 (restart) and R24 (snapshot), and R10 and R18 changed to match. All 24 are proven.
 - 31 new deliberate breaks, 30 caught the first time. The miss was a restart while the parser is backed up 3 msgs deep, and test_restart covers that now.
 - Real day again: VALX matches all day at 1 and at 50 msgs per packet.
+
+### log-84: trade_signal is proven (2026-12-23)
+- 12 rules, checked by a random test against a separate C++ version (5 seeds of 200,000 cycles) and proven with Yosys for any input.
+- The random test counts how often each condition was the only thing stopping a fire. If a check got dropped, that's the case that shows it.
+- The order goes out at our trigger price even when the market is better. It's a limit, so Nasdaq still fills it at the better price, and if that price is gone by the time we get there it can take the next one.
+- 25 new deliberate breaks. The random test missed 2. One cut the spread to 16b, and it never tried a spread that wide, so it does now. The other made the fire count wrap at 16b, which takes 65,536 fires to show up. The proof caught both.
+- 1 SVA needed fixing, not the RTL: like in log-82, it looked back across a reset.

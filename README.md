@@ -2,7 +2,7 @@ An open source Nasdaq trading system on an FPGA (Xilinx ZCU104), written in Syst
 
 It decides in 8 clock cycles, from the last byte of a new order to ours firing. That's 33 ns at 240 MHz (the cycles are measured in simulation, and the clock speed still needs a new Vivado build).
 
-What works today is the core below, tested on a full real Nasdaq day. The goal is a complete system a trading firm could wire into the exchange, plus a mode that trades through a broker for everyone else.
+What works today is the core below, tested on a full real Nasdaq day. The goal is everything around a trading algorithm, so the only thing you bring is your own. A trading firm could wire it into the exchange, and everyone else could trade through a broker.
 
 ![datapath](docs/datapath.png)
 
@@ -43,7 +43,7 @@ You need Verilator 5. This runs the whole pipeline, and the other testbenches ha
 verilator --cc --exe --build -j 0 --assert +define+SIM --top-module top rtl/msg_pkg.sv rtl/skid_buffer.sv rtl/async_fifo.sv rtl/moldudp_deframer.sv rtl/itch_parser.sv rtl/order_book.sv rtl/trade_signal.sv rtl/top_csr.sv rtl/top.sv tb/tb_top.cpp && ./obj_dir/Vtop
 ```
 
-The formal proof of top_csr:
+The formal proofs of top_csr and trade_signal:
 ```
 pip install yowasp-yosys
 python3 formal/prove.py
@@ -70,7 +70,7 @@ Done:
 - [x] Latency measured from the message that fired
 - [x] C++ reference model and random testing
 - [x] SVAs on every module
-- [x] Formal proof of top_csr
+- [x] Formal proofs of top_csr and trade_signal
 - [x] Full real Nasdaq day through the model, and through the RTL in Verilator
 - [x] Running on the ZCU104 over AXI-DMA
 - [x] Multi-symbol sizing on a real day

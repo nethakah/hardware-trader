@@ -1812,6 +1812,22 @@ static void test_restart_mid_packet(){
     }
 }
 
+// a reset leaves the size at 0, so this is software forgetting to set it
+static void test_no_size_never_fires(){
+    std::printf("TEST24: armed with no order size, nothing goes out\n");
+    Vtop *dut = fresh_dut();
+    preload(dut, true, true, 1230500, 0, 1000, 50);
+    push_trading_state(dut, 1, 'T');
+    uint8_t packet[256];
+    size_t n = trigger_packet(packet, false);
+    push_packet(dut, packet, n);
+    check(dut->fire_count, 0, "no order for 0 shares");
+    check(axi_read(dut, REG_CONTROL), 0x3, "still armed");
+
+    dut->final();
+    delete dut;
+}
+
 int main(int argc, char **argv){
     Verilated::commandArgs(argc, argv);
 
@@ -1838,6 +1854,7 @@ int main(int argc, char **argv){
     test_impossible_execution();
     test_snapshot();
     test_restart_mid_packet();
+    test_no_size_never_fires();
 
     std::printf("\n%s (Failures: %d)\n",
                 failures ? "FAILED" : "PASSED", failures);

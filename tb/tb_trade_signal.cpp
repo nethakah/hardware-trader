@@ -8,6 +8,8 @@ verilator --cc --exe --build -j 0 --assert +define+SIM --top-module trade_signal
 #include <verilated.h>
 #include <cstdio>
 #include <cstdint>
+#include <random>
+#include <string>
 #include "contracts.hpp"
 
 static int failures = 0;
@@ -380,6 +382,158 @@ static void test_crossed_book_never_fires(){
     delete dut;
 }
 
+// the size is 0 after a reset, so arming without setting it would send an order for nothing
+static void test_zero_shares_never_fires(){
+    std::printf("TEST15: an order for 0 shares never fires\n");
+    for (bool buy : {true, false}){
+        Vtrade_signal *dut = fresh_dut();
+        preload(dut, true, buy, buy ? 1230500 : 1230000, 0, 1000, 50);
+        check(market_update(dut, 1230000, 500, 1230500, 500), false, "0 shares, no fire");
+        check(dut->fire_count, 0, "and nothing counted");
+        dut->cfg_order_shares = 1;
+        check(market_update(dut, 1230000, 500, 1230500, 500), true, "1 share is a real order");
+        dut->final();
+        delete dut;
+    }
+}
+
+// written from the rules and not from the RTL, so the 2 can't share a bug
+// every reason not to fire is its own bit
+enum Reason {
+    DISARMED, HALTED, BOOK_NOT_OK, NO_BID, NO_ASK, CROSSED, PRICE, SIZE, SPREAD, NO_SHARES, JUST_FIRED, NUM_REASONS
+};
+static const char *REASON_NAMES[NUM_REASONS] = {
+    "disarmed", "halted", "book not ok", "no bid", "no ask", "crossed or locked", "price", "size", "spread", "0 shares", "fired last cycle"
+};
+
+static uint32_t reasons_not_to_fire(const Vtrade_signal *dut, bool just_fired){
+    int64_t bid = dut->best_bid_price; // 64b, so nothing in here can wrap
+    int64_t ask = dut->best_ask_price;
+    bool buy = dut->cfg_side;
+    bool no[NUM_REASONS] = {};
+    no[DISARMED] = !dut->cfg_armed;
+    no[HALTED] = !dut->symbol_trading;
+    no[BOOK_NOT_OK] = !dut->book_ok;
+    no[NO_BID] = bid == BID_EMPTY;
+    no[NO_ASK] = ask == ASK_EMPTY;
+    no[CROSSED] = bid >= ask;
+    no[PRICE] = buy ? ask > (int64_t)dut->cfg_trigger_price : bid < (int64_t)dut->cfg_trigger_price;
+    no[SIZE] = (buy ? dut->best_ask_shares : dut->best_bid_shares) < dut->cfg_size_min;
+    no[SPREAD] = ask - bid > (int64_t)dut->cfg_spread_max;
+    no[NO_SHARES] = dut->cfg_order_shares == 0;
+    no[JUST_FIRED] = just_fired;
+    uint32_t bits = 0;
+    for (int i = 0; i < NUM_REASONS; i++){
+        bits |= (uint32_t)no[i] << i;
+    }
+    return bits;
+}
+
+static void test_random_against_rules(uint32_t seed){
+    std::printf("TEST16: random markets and settings against the rules, seed %u\n", seed);
+    Vtrade_signal *dut = fresh_dut();
+    std::mt19937 rng(seed);
+    auto one_in = [&](uint32_t n){ return rng() % n == 0; };
+    // close together, so every comparison lands on both sides and right on the edge. sometimes the far ends of 32b
+    auto near = [&](uint32_t base){ return one_in(30) ? (one_in(2) ? 0u : 0xFFFFFFFFu) : base + rng() % 8; };
+
+    int failures_before = failures;
+    bool just_fired = false;
+    uint32_t fires = 0;
+    uint32_t alone[NUM_REASONS] = {}; // times it was the only reason not to fire
+    uint32_t buys = 0, sells = 0, price_edge = 0, size_edge = 0, spread_edge = 0, better = 0, resets = 0, no_update = 0;
+
+    static constexpr int CYCLES = 200000;
+    for (int cycle = 0; cycle < CYCLES && failures - failures_before < 5; cycle++){
+        dut->clk = 0;
+        dut->rst_n = !one_in(2000);
+        dut->book_valid = !one_in(4);
+        dut->cfg_armed = !one_in(8);
+        dut->symbol_trading = !one_in(8);
+        dut->book_ok = !one_in(8);
+        dut->cfg_side = one_in(2);
+        dut->best_bid_price = near(1000);
+        dut->best_ask_price = near(1005);
+        dut->cfg_trigger_price = near(1003);
+        dut->best_bid_shares = near(100);
+        dut->best_ask_shares = near(100);
+        dut->cfg_size_min = near(98);
+        dut->cfg_spread_max = near(4);
+        if (one_in(10)){ // a real wide market, so every bit of the spread matters
+            dut->best_ask_price = dut->best_bid_price + (rng() >> rng() % 32);
+            dut->cfg_trigger_price = dut->cfg_side ? 0xFFFFFFFE : 1;
+            dut->cfg_spread_max = one_in(2) ? dut->best_ask_price - dut->best_bid_price + rng() % 3 - 1 : rng() >> rng() % 32;
+        }
+        dut->cfg_order_shares = one_in(8) ? 0 : rng();
+        dut->msg_ingress_cycle = rng();
+        dut->msg_packet_cycle = rng();
+        dut->eval();
+
+        uint32_t why_not = reasons_not_to_fire(dut, just_fired);
+        bool fire = dut->rst_n && dut->book_valid && why_not == 0;
+        bool market = !(why_not & (1u << NO_BID | 1u << NO_ASK | 1u << CROSSED));
+        check(dut->spread, market ? dut->best_ask_price - dut->best_bid_price : 0xFFFFFFFF, "spread");
+        if (dut->rst_n && dut->book_valid){
+            for (int i = 0; i < NUM_REASONS; i++){
+                alone[i] += why_not == 1u << i;
+            }
+        }
+        no_update += dut->rst_n && !dut->book_valid && why_not == 0;
+        if (fire){
+            uint32_t price = dut->cfg_side ? dut->best_ask_price : dut->best_bid_price;
+            uint32_t size = dut->cfg_side ? dut->best_ask_shares : dut->best_bid_shares;
+            (dut->cfg_side ? buys : sells)++;
+            price_edge += price == dut->cfg_trigger_price;
+            better += price != dut->cfg_trigger_price;
+            size_edge += size == dut->cfg_size_min;
+            spread_edge += dut->best_ask_price - dut->best_bid_price == dut->cfg_spread_max;
+        }
+
+        dut->clk = 1;
+        dut->eval();
+        fires = !dut->rst_n ? 0 : fires + fire;
+        resets += !dut->rst_n;
+        check(dut->order_fire, fire, "fires exactly when it should");
+        check(dut->fire_count, fires, "fire count");
+        if (fire){
+            check(dut->order_side, dut->cfg_side, "order side");
+            check(dut->order_price, dut->cfg_trigger_price, "order price is our trigger");
+            check(dut->order_shares, dut->cfg_order_shares, "order size");
+            check(dut->order_ingress_cycle, dut->msg_ingress_cycle, "stamp of the msg that fired");
+            check(dut->order_packet_cycle, dut->msg_packet_cycle, "stamp of its packet");
+        }
+        just_fired = fire;
+        if (failures != failures_before){
+            std::printf("    seed %u, cycle %d\n", seed, cycle);
+        }
+    }
+
+    // 0 of any of these means it never got tested
+    auto seen = [&](const std::string &what, uint32_t count){
+        if (seed == 1){
+            std::printf("    %-34s %u\n", what.c_str(), count);
+        }
+        check(count > 0, 1, what.c_str());
+    };
+    for (int i = 0; i < NUM_REASONS; i++){
+        if (i == NO_ASK){
+            continue; // no ask is price 0xFFFFFFFF, so the price or spread nearly always says no too. TEST8 has it
+        }
+        seen(std::string("only reason: ") + REASON_NAMES[i], alone[i]);
+    }
+    seen("would've fired, but no update", no_update);
+    seen("buys", buys);
+    seen("sells", sells);
+    seen("price right at the trigger", price_edge);
+    seen("price better than the trigger", better);
+    seen("size right at the min", size_edge);
+    seen("spread right at the max", spread_edge);
+    seen("resets", resets);
+
+    dut->final();
+    delete dut;
+}
+
 int main(int argc, char **argv){
     Verilated::commandArgs(argc, argv);
 
@@ -397,6 +551,10 @@ int main(int argc, char **argv){
     test_book_not_ok_blocks_fire();
     test_no_back_to_back_fire();
     test_crossed_book_never_fires();
+    test_zero_shares_never_fires();
+    for (uint32_t seed = 1; seed <= 5; seed++){
+        test_random_against_rules(seed);
+    }
 
     std::printf("\n%s (Failures: %d)\n",
                 failures ? "FAILED" : "PASSED", failures);

@@ -24,7 +24,7 @@ module trade_signal
     input logic cfg_armed, // 1=go, 0=killswitch
     input logic cfg_side, // buy=1 or sell=0
     input logic[31:0] cfg_trigger_price, // at this price or better
-    input logic[31:0] cfg_order_shares, // size of preloaded order
+    input logic[31:0] cfg_order_shares, // size of preloaded order (0 = never fire)
     input logic[31:0] cfg_spread_max, // widest ask - bid to trade into
     input logic[31:0] cfg_size_min, // need at least this many at the top
 
@@ -90,7 +90,8 @@ end
 // anything uncertain is a no
 logic conditions_ok;
 always_comb begin
-    if (!cfg_armed || !symbol_trading || !book_ok || !market_valid || !price_ok || !size_ok || !spread_ok) begin
+    // the order size is 0 after a reset, so 0 means software never set it
+    if (!cfg_armed || !symbol_trading || !book_ok || !market_valid || !price_ok || !size_ok || !spread_ok || cfg_order_shares == '0) begin
         conditions_ok = '0;
     end 
     else begin
@@ -185,7 +186,7 @@ end
     else $error("fire_count didn't increment on order_fire");
     assert property(
         @(posedge clk) disable iff (!rst_n)
-        (fire_count != $past(fire_count)) |-> order_fire
+        ($past(rst_n) && fire_count != $past(fire_count)) |-> order_fire
     )
     else $error("fire_count incremented without a fire");
     assert property(
@@ -193,6 +194,11 @@ end
         order_fire |-> $past(price_ok && size_ok && spread_ok)
     )
     else $error("fired with a price, size or spread condition false");
+    assert property(
+        @(posedge clk) disable iff (!rst_n)
+        order_fire |-> (order_shares != '0)
+    )
+    else $error("fired an order for 0 shares");
 `endif
 
 endmodule
