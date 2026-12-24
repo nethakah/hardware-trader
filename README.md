@@ -1,6 +1,6 @@
 An open source Nasdaq trading system on an FPGA (Xilinx ZCU104), written in SystemVerilog. Raw market data goes in, the order book gets built in hardware, and an order fires when the price is right. Software sets it up and watches, but it's never in the trading path.
 
-It decides in 8 clock cycles, from the last byte of a new order to ours firing. That's 33 ns at 240 MHz (the cycles are measured in simulation, and the clock speed still needs a new Vivado build).
+It decides in 33 ns, measured on the board with v1.0.0. That's 8 clock cycles at 240 MHz, from the last byte of a new order to ours firing.
 
 What works today is the core below, tested on a full real Nasdaq day. The goal is everything around a trading algorithm, so the only thing you bring is your own. A trading firm could wire it into the exchange, and everyone else could trade through a broker.
 
@@ -14,6 +14,20 @@ What works today is the core below, tested on a full real Nasdaq day. The goal i
 6. top_csr holds the settings and status that software reads and writes.
 
 If anything looks wrong, it doesn't trade. That covers lost or broken messages, a halted stock, a book that might be missing orders, and settings that just changed. Software has to clear the problem and arm it again.
+
+## Results
+From v1.0.0, built with Vivado 2024.1 and run on the ZCU104.
+
+| | |
+| :-- | :-- |
+| Latency | 33 ns (8 cycles) |
+| Clock | 240 MHz, with 0.133 ns to spare |
+| LUTs | 21,534 (9.35%) |
+| Registers | 5,070 (1.10%) |
+| Block RAM | 1 |
+| DSPs | 0 |
+
+It ran 20,000 random messages on the board and the book matched the model. The design has grown since then. It's still 8 cycles in simulation, and the rest gets updated with the next Vivado build. The full reports are in [fpga/results](fpga/results).
 
 ## FSMs
 
@@ -76,7 +90,7 @@ Done:
 - [x] Multi-symbol sizing on a real day
 
 Core:
-- [ ] New Vivado build (the last one is from August)
+- [ ] New Vivado build
 - [ ] Formal proofs of the other modules
 - [ ] Half-penny prices (an SEC rule for Nov 2027)
 
