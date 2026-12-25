@@ -536,3 +536,18 @@ source fpga/scripts/create_bd.tcl
 - The order goes out at our trigger price even when the market is better. It's a limit, so Nasdaq still fills it at the better price, and if that price is gone by the time we get there it can take the next one.
 - 25 new deliberate breaks. The random test missed 2. One cut the spread to 16b, and it never tried a spread that wide, so it does now. The other made the fire count wrap at 16b, which takes 65,536 fires to show up. The proof caught both.
 - 1 SVA needed fixing, not the RTL: like in log-82, it looked back across a reset.
+
+### log-85: Risk gate with no added latency (2026-12-24)
+- It's the last thing before an order leaves, and it's its own module so swapping trade_signal for another algorithm can't skip it. It also checks the kill switch, halts and book_ok again, since someone else's module might not.
+- First plan was a registered stage, which costs a cycle. Instead there's no register on the way out: anything slow is worked out before the order shows up (room left under the position limit, the price range), so all that's left is compares, side by side, on the way into the next module's registers. Still 8 cycles, and tb_top fails now if that ever changes.
+- The price range gets registered on the same edge trade_signal decides on, so both see the same market.
+- Timing isn't proven until Vivado runs. The longest path is about half as many operations as trade_signal's (6 vs 13 before mapping, from Yosys), and 1 long carry chain where that one has 2, and that one met 240 MHz. Counting orders as `count + out_fire` put a 32b add after all the compares, so it's an enable now.
+- Position is worst case. Every order counts as filled until software writes the real position. Buys and sells keep their own room, since a sell that hasn't filled can't make room for a buy.
+- New settings don't reset the gap or the window, or software stuck in a loop could get around them. A commit without a new position keeps counting what was already sent.
+- The window is a fixed one, so 2 windows back to back can put up to twice the max close together. The min gap is what limits that.
+- A blocked order disarms and saves every check it failed. Every limit is 0 after a reset, so nothing gets out until they're set.
+- 1 fire per arm stays until there's an order tracker. After a fire the book still shows those shares until our own trade comes back on the feed, so it would go after them twice.
+- 13 rules, proven. The proof assumes the limits only change with cfg_load, and top_csr's new R25 proves it does that.
+- The first proof took 10+ minutes. It's split now: the helpers get proven first, then the rules use them, and the 1 hard bit of algebra (shares > room is the same as position + sent + shares > max) is its own line. About 35 s.
+- 35 new deliberate breaks, all caught, and the proof alone rejects all 27 in the gate. A window of 0 (never ends) that quietly ended after 2^32 cycles is one only the proof could see.
+- Real day again: VALX matches all day.

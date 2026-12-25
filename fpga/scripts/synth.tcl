@@ -16,6 +16,7 @@ read_verilog -sv rtl/moldudp_deframer.sv
 read_verilog -sv rtl/itch_parser.sv
 read_verilog -sv rtl/order_book.sv
 read_verilog -sv rtl/trade_signal.sv
+read_verilog -sv rtl/risk_gate.sv
 read_verilog -sv rtl/top_csr.sv
 read_verilog -sv rtl/top.sv
 

@@ -11,9 +11,10 @@ What works today is the core below, tested on a full real Nasdaq day. The goal i
 3. itch_parser turns the bytes into messages.
 4. order_book keeps every order for 1 stock and works out the best bid and ask.
 5. trade_signal fires the order when the price, size and spread are all good.
-6. top_csr holds the settings and status that software reads and writes.
+6. risk_gate checks the order is safe to send: its size, its price, our position, and how fast we're sending. It adds 0 cycles.
+7. top_csr holds the settings and status that software reads and writes.
 
-If anything looks wrong, it doesn't trade. That covers lost or broken messages, a halted stock, a book that might be missing orders, and settings that just changed. Software has to clear the problem and arm it again.
+If anything looks wrong, it doesn't trade. That covers lost or broken messages, a halted stock, a book that might be missing orders, settings that just changed, and any order past the risk limits. Software has to clear the problem and arm it again.
 
 ## Results
 From v1.0.0, built with Vivado 2024.1 and run on the ZCU104.
@@ -54,10 +55,10 @@ It ran 20,000 random messages on the board and the book matched the model. The d
 ## Running it
 You need Verilator 5. This runs the whole pipeline, and the other testbenches have their command at the top of the file.
 ```
-verilator --cc --exe --build -j 0 --assert +define+SIM --top-module top rtl/msg_pkg.sv rtl/skid_buffer.sv rtl/async_fifo.sv rtl/moldudp_deframer.sv rtl/itch_parser.sv rtl/order_book.sv rtl/trade_signal.sv rtl/top_csr.sv rtl/top.sv tb/tb_top.cpp && ./obj_dir/Vtop
+verilator --cc --exe --build -j 0 --assert +define+SIM --top-module top rtl/msg_pkg.sv rtl/skid_buffer.sv rtl/async_fifo.sv rtl/moldudp_deframer.sv rtl/itch_parser.sv rtl/order_book.sv rtl/trade_signal.sv rtl/risk_gate.sv rtl/top_csr.sv rtl/top.sv tb/tb_top.cpp && ./obj_dir/Vtop
 ```
 
-The formal proofs of top_csr and trade_signal:
+The formal proofs of top_csr, trade_signal and risk_gate:
 ```
 pip install yowasp-yosys
 python3 formal/prove.py
@@ -84,7 +85,8 @@ Done:
 - [x] Latency measured from the message that fired
 - [x] C++ reference model and random testing
 - [x] SVAs on every module
-- [x] Formal proofs of top_csr and trade_signal
+- [x] Risk gate
+- [x] Formal proofs of top_csr, trade_signal and risk_gate
 - [x] Full real Nasdaq day through the model, and through the RTL in Verilator
 - [x] Running on the ZCU104 over AXI-DMA
 - [x] Multi-symbol sizing on a real day
@@ -95,7 +97,6 @@ Core:
 - [ ] Half-penny prices (an SEC rule for Nov 2027)
 
 Orders:
-- [ ] Risk gate
 - [ ] OUCH encoder and order tracker
 
 Broker mode:

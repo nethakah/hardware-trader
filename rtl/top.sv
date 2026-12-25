@@ -1,7 +1,7 @@
 /* verilator lint_off UNUSEDSIGNAL */
 /* verilator lint_off UNUSEDPARAM */
 
-// the whole pipeline: DMA bytes -> async FIFO -> deframer -> parser -> order book -> trade_signal
+// the whole pipeline: DMA bytes -> async FIFO -> deframer -> parser -> order book -> trade_signal -> risk_gate
 // top_csr is how software talks to it, and the latency timers live here
 module top
     import msg_pkg::*;
@@ -77,6 +77,15 @@ module top
     logic[15:0] cfg_stock_locate;
     logic[31:0] cfg_spread_max;
     logic[31:0] cfg_size_min;
+    logic signed[31:0] cfg_position;
+    logic[31:0] cfg_max_position;
+    logic[31:0] cfg_max_shares;
+    logic[31:0] cfg_price_band;
+    logic[31:0] cfg_min_gap;
+    logic[31:0] cfg_max_orders;
+    logic[31:0] cfg_window;
+    logic cfg_load;
+    logic cfg_new_position;
     logic restart;
 
     // fifo to deframer (core_clk domain)
@@ -120,6 +129,18 @@ module top
     logic book_ok;
     logic book_clearing;
     logic book_from_open;
+
+    // signal to risk gate
+    logic signal_fire;
+    logic signal_side;
+    logic[31:0] signal_price;
+    logic[31:0] signal_shares;
+    logic[31:0] signal_count;
+    logic order_blocked;
+    logic[31:0] blocked_count;
+    logic[7:0] block_reason;
+    logic[32:0] sent_buys;
+    logic[32:0] sent_sells;
 
     // latency timers
     logic[31:0] cycle_count; // 1 tick per core_clk
@@ -194,6 +215,15 @@ module top
         .cfg_spread_max(cfg_spread_max),
         .cfg_size_min(cfg_size_min),
         .cfg_stock_locate(cfg_stock_locate),
+        .cfg_position(cfg_position),
+        .cfg_max_position(cfg_max_position),
+        .cfg_max_shares(cfg_max_shares),
+        .cfg_price_band(cfg_price_band),
+        .cfg_min_gap(cfg_min_gap),
+        .cfg_max_orders(cfg_max_orders),
+        .cfg_window(cfg_window),
+        .cfg_load(cfg_load),
+        .cfg_new_position(cfg_new_position),
         .restart(restart),
 
         // in (status signals from pipeline)
@@ -223,7 +253,12 @@ module top
         .dup_count(dup_count),
         .msg_error_count(msg_error_count),
         .session_error(session_error),
-        .order_fire(order_fire)
+        .order_fire(order_fire),
+        .order_blocked(order_blocked),
+        .blocked_count(blocked_count),
+        .block_reason(block_reason),
+        .sent_buys(sent_buys),
+        .sent_sells(sent_sells)
     );
 
     /* 
@@ -392,17 +427,63 @@ module top
         .cfg_spread_max(cfg_spread_max),
         .cfg_size_min(cfg_size_min),
 
-        // out (fired order)
-        .order_fire(order_fire),
-        .order_side(order_side),
-        .order_price(order_price),
-        .order_shares(order_shares),
+        // out (fired order, still has to get through the risk gate)
+        .order_fire(signal_fire),
+        .order_side(signal_side),
+        .order_price(signal_price),
+        .order_shares(signal_shares),
         .order_ingress_cycle(order_ingress_cycle),
         .order_packet_cycle(order_packet_cycle),
 
         // out (status signals)
         .spread(spread),
-        .fire_count(fire_count)
+        .fire_count(signal_count)
+    );
+
+    /*
+    Risk gate
+    */
+    risk_gate u_risk(
+        .clk(core_clk),
+        .rst_n(core_rst_n),
+
+        // in (order from the signal stage)
+        .in_fire(signal_fire),
+        .in_side(signal_side),
+        .in_price(signal_price),
+        .in_shares(signal_shares),
+
+        // in (market state from orderbook)
+        .best_bid_price(book_bid_price),
+        .best_ask_price(book_ask_price),
+        .symbol_trading(symbol_trading),
+        .book_ok(book_ok),
+
+        // in (limits from software)
+        .cfg_armed(cfg_armed),
+        .cfg_position(cfg_position),
+        .cfg_max_position(cfg_max_position),
+        .cfg_max_shares(cfg_max_shares),
+        .cfg_price_band(cfg_price_band),
+        .cfg_min_gap(cfg_min_gap),
+        .cfg_max_orders(cfg_max_orders),
+        .cfg_window(cfg_window),
+        .cfg_load(cfg_load),
+        .cfg_new_position(cfg_new_position),
+
+        // out (the order that leaves)
+        .out_fire(order_fire),
+        .out_side(order_side),
+        .out_price(order_price),
+        .out_shares(order_shares),
+
+        // out (status signals)
+        .blocked(order_blocked),
+        .sent_count(fire_count),
+        .blocked_count(blocked_count),
+        .block_reason(block_reason),
+        .sent_buys(sent_buys),
+        .sent_sells(sent_sells)
     );
 
     `ifdef SIM
@@ -419,6 +500,10 @@ module top
             @(posedge core_clk) disable iff (!core_rst_n)
             order_fire |-> !sva_fired_since_arm
         ) else $error("fired twice on 1 arm");
+        assert property(
+            @(posedge core_clk) disable iff (!core_rst_n)
+            !signal_fire |-> (signal_count == fire_count + blocked_count)
+        ) else $error("an order from trade_signal got lost");
         // as distances back from now, so it still holds when cycle_count wraps (every ~18 s)
         assert property(
             @(posedge core_clk) disable iff (!core_rst_n)

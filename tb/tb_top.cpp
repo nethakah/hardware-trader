@@ -1,6 +1,6 @@
 /*
 rm -rf obj_dir
-verilator --cc --exe --build -j 0 --assert +define+SIM --top-module top rtl/msg_pkg.sv rtl/skid_buffer.sv rtl/async_fifo.sv rtl/moldudp_deframer.sv rtl/itch_parser.sv rtl/order_book.sv rtl/trade_signal.sv rtl/top_csr.sv rtl/top.sv tb/tb_top.cpp
+verilator --cc --exe --build -j 0 --assert +define+SIM --top-module top rtl/msg_pkg.sv rtl/skid_buffer.sv rtl/async_fifo.sv rtl/moldudp_deframer.sv rtl/itch_parser.sv rtl/order_book.sv rtl/trade_signal.sv rtl/risk_gate.sv rtl/top_csr.sv rtl/top.sv tb/tb_top.cpp
 ./obj_dir/Vtop
 */
 
@@ -42,6 +42,14 @@ static constexpr uint32_t REG_DUP_COUNT = 0x60;
 static constexpr uint32_t REG_MSG_ERROR_COUNT = 0x64;
 static constexpr uint32_t REG_RESTART = 0x68;
 static constexpr uint32_t REG_SNAPSHOT = 0x6C;
+static constexpr uint32_t REG_POSITION = 0x70;
+static constexpr uint32_t REG_MAX_POSITION = 0x74;
+static constexpr uint32_t REG_MAX_SHARES = 0x78;
+static constexpr uint32_t REG_PRICE_BAND = 0x7C;
+static constexpr uint32_t REG_MAX_ORDERS = 0x84;
+static constexpr uint32_t REG_BLOCKED_COUNT = 0x8C;
+static constexpr uint32_t REG_BLOCK_REASON = 0x90;
+static constexpr uint32_t REG_SENT_BUYS = 0x94;
 
 static uint64_t sim_time = 0;
 
@@ -263,6 +271,12 @@ static void preload(
     axi_write(dut, REG_SPREAD_MAX, spread_max);
     axi_write(dut, REG_SIZE_MIN, size_min);
     axi_write(dut, REG_SIDE, side ? 1 : 0);
+    // risk limits wide open, the tests about them set their own
+    axi_write(dut, REG_POSITION, 0);
+    axi_write(dut, REG_MAX_POSITION, 0xFFFFFFFF);
+    axi_write(dut, REG_MAX_SHARES, 0xFFFFFFFF);
+    axi_write(dut, REG_PRICE_BAND, 0xFFFFFFFF);
+    axi_write(dut, REG_MAX_ORDERS, 0xFFFFFFFF);
     axi_write(dut, REG_COMMIT, 1);
     wait_book_ready(dut);
     axi_write(dut, REG_CONTROL, armed ? 0x1 : 0x0);
@@ -496,6 +510,7 @@ static void test_end2end_fire(){
     check(dut->order_shares, 100, "order has preloaded size");
 
     uint32_t decision = read_status(dut, REG_FIRE_LATENCY);
+    check(decision, 8, "still 8 cycles, speed is the whole point");
     uint32_t ingest = read_status(dut, REG_PACKET_LATENCY);
     std::printf("\ndecision latency: %u cycles (%.1f ns) (pipeline reaction)\n", 
                 (unsigned)decision, decision*3.476);
@@ -1828,6 +1843,69 @@ static void test_no_size_never_fires(){
     delete dut;
 }
 
+// a price typo. trade_signal thinks it's a great deal, the risk gate doesn't
+static void test_risk_gate_stops_a_typo(){
+    std::printf("TEST25: a buy at 10x the market gets blocked\n");
+    Vtop *dut = fresh_dut();
+    preload(dut, false, true, 12305000, 100, 1000, 50);
+    axi_write(dut, REG_PRICE_BAND, 10000); // $1.00
+    axi_write(dut, REG_COMMIT, 1);
+    axi_write(dut, REG_CONTROL, 0x1);
+    push_trading_state(dut, 1, 'T');
+    uint8_t packet[256];
+    size_t n = trigger_packet(packet, false);
+    push_packet(dut, packet, n);
+    check(dut->fire_count, 0, "nothing went out");
+    check(axi_read(dut, REG_CONTROL), 0x42, "disarmed, [6] says the risk gate did it");
+    check(read_status(dut, REG_BLOCKED_COUNT), 1, "1 blocked");
+    check(axi_read(dut, REG_BLOCK_REASON), 1 << 3, "because of the price");
+    axi_write(dut, REG_CONTROL, 0x1);
+    check(axi_read(dut, REG_CONTROL), 0x42, "can't arm over it");
+    axi_write(dut, REG_CONTROL, 0x40);
+    axi_write(dut, REG_CONTROL, 0x1);
+    check(axi_read(dut, REG_CONTROL), 0x3, "can once it's cleared");
+
+    dut->final();
+    delete dut;
+}
+
+// 400 shares an order and a limit of 1000, so the 3rd one doesn't fit
+static void test_risk_gate_position(){
+    std::printf("TEST26: orders add up until software says what we really have\n");
+    Vtop *dut = fresh_dut();
+    preload(dut, false, true, 1230500, 400, 1000, 50);
+    axi_write(dut, REG_MAX_POSITION, 1000);
+    axi_write(dut, REG_COMMIT, 1);
+    push_trading_state(dut, 1, 'T');
+    push_add(dut, 'S', 2, simple_add(100, true, 1230000, 500));
+    push_add(dut, 'S', 3, simple_add(200, false, 1230500, 500));
+    uint64_t seq = 4;
+    auto arm_and_update = [&](){
+        axi_write(dut, REG_CONTROL, 0x8); // clear the last fire
+        axi_write(dut, REG_CONTROL, 0x1);
+        push_add(dut, 'S', seq, simple_add(300 + seq, true, 1229000, 100));
+        seq++;
+    };
+    arm_and_update();
+    arm_and_update();
+    check(dut->fire_count, 2, "800 shares sent");
+    check(read_status(dut, REG_SENT_BUYS), 800, "and counted");
+    arm_and_update();
+    check(dut->fire_count, 2, "the 3rd would make 1200");
+    check(axi_read(dut, REG_CONTROL) & 0x41, 0x40, "blocked and disarmed");
+
+    // only 100 of the 800 filled and the rest got cancelled
+    axi_write(dut, REG_POSITION, 100);
+    axi_write(dut, REG_COMMIT, 1);
+    axi_write(dut, REG_CONTROL, 0x40);
+    arm_and_update();
+    check(dut->fire_count, 3, "room again");
+    check(read_status(dut, REG_SENT_BUYS), 400, "counting from the new position");
+
+    dut->final();
+    delete dut;
+}
+
 int main(int argc, char **argv){
     Verilated::commandArgs(argc, argv);
 
@@ -1855,6 +1933,8 @@ int main(int argc, char **argv){
     test_snapshot();
     test_restart_mid_packet();
     test_no_size_never_fires();
+    test_risk_gate_stops_a_typo();
+    test_risk_gate_position();
 
     std::printf("\n%s (Failures: %d)\n",
                 failures ? "FAILED" : "PASSED", failures);

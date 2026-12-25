@@ -12,6 +12,7 @@ add_files -norecurse {
     rtl/itch_parser.sv
     rtl/order_book.sv
     rtl/trade_signal.sv
+    rtl/risk_gate.sv
     rtl/top_csr.sv
     rtl/top.sv
 }

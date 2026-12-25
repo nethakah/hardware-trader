@@ -14,10 +14,15 @@ SITUATIONS = { # same order as f_cov in each rules file, bit 0 first
         'a 2nd write waiting on a stuck response', 'commit while armed', 'gap, fire and framing at once', 'gap beats an arm',
         'clearing a trip', 'arm refused', 'partial write', 'data before address',
         'another session while armed', 'restart while armed', 'a read on the same edge as a snapshot',
+        'a blocked order while armed', 'a commit with a new position',
     ],
     'trade_signal': [
         'a buy fires', 'a sell fires', 'a buy fires below the trigger', 'fires with the spread right at the max',
         'stopped only by a size of 0', 'stopped only by the fire right before it', 'fires twice',
+    ],
+    'risk_gate': [
+        'a buy goes out', 'a sell goes out', 'stopped only by the position limit', 'stopped only by the min gap', 'stopped only by the window',
+        'goes out right at the position limit', 'stopped because a sell might not fill', 'goes out while short',
     ],
 }
 
@@ -36,20 +41,41 @@ def solve(module, rtl, rules, define='', induction=True):
     run = subprocess.run(['yowasp-yosys', '-p', script], cwd=work, capture_output=True, text=True)
     return run.returncode, run.stdout + run.stderr
 
+def split(rules):
+    # what the rules file sets up, the rules, the helpers (if it has any), and the situations
+    checks, covers = rules.split('`ifdef COVER')
+    checks, _, helpers = checks.partition('// HELPERS')
+    blocks = re.findall(r'(?s)always_comb if \(p_valid[^\n]*\) begin.*?\nend\n', checks)
+    model = checks
+    for block in blocks:
+        if 'assume(' not in block:
+            model = model.replace(block, '')
+    return model, checks, '// ' + helpers if helpers else '', '`ifdef COVER' + covers
+
+def prove_rules(module, rtl, rules):
+    model, checks, helpers, _ = split(rules)
+    parts = [checks]
+    if helpers: # prove the helpers by themselves, then the rules can lean on them. way faster than all at once
+        parts = [model + helpers, checks + helpers.replace('assert(', 'assume(')]
+    for part in parts:
+        code, out = solve(module, rtl, part)
+        if code != 0 or 'Induction step proven' not in out:
+            return False, out
+    return True, ''
+
 def prove(module):
     rtl = (REPO / f'rtl/{module}.sv').read_text()
     rules = (REPO / f'formal/{module}_rules.sv').read_text()
-    code, out = solve(module, rtl, rules)
-    if code != 0 or 'Induction step proven' not in out:
+    ok, out = prove_rules(module, rtl, rules)
+    if not ok:
         print(out[-6000:])
         raise SystemExit(f'{module}: NOT PROVEN')
     print(f'{module}: PROVEN, every rule holds for any input, any number of cycles after a reset')
 
     # drop the rules so the only thing that can fail is the situation itself
-    model, covers = rules.split('`ifdef COVER')
-    model = re.sub(r'(?s)always_comb if \(p_valid[^\n]*\) begin.*?\nend\n', '', model)
+    model, _, _, covers = split(rules)
     for i, name in enumerate(SITUATIONS[module]):
-        code, out = solve(module, rtl, model + '`ifdef COVER' + covers, f'-DCOVER={i}', induction=False)
+        code, out = solve(module, rtl, model + covers, f'-DCOVER={i}', induction=False)
         if code == 0 or 'model found' not in out:
             raise SystemExit(f"never happens, so its rule was never tested: {name}")
         cycles = re.findall(r'\[base case (\d+)\]', out)[-1]

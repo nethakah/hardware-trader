@@ -3,7 +3,7 @@
 // (1 msg per packet by default, so that's after every message)
 /*
 rm -rf obj_dir
-verilator --cc --exe --build -j 0 --assert +define+SIM --public-flat-rw --top-module top rtl/msg_pkg.sv rtl/skid_buffer.sv rtl/async_fifo.sv rtl/moldudp_deframer.sv rtl/itch_parser.sv rtl/order_book.sv rtl/trade_signal.sv rtl/top_csr.sv rtl/top.sv tb/replay/replay_rtl.cpp tb/replay/itch_file_reader.cpp -LDFLAGS -lz -o replay_rtl
+verilator --cc --exe --build -j 0 --assert +define+SIM --public-flat-rw --top-module top rtl/msg_pkg.sv rtl/skid_buffer.sv rtl/async_fifo.sv rtl/moldudp_deframer.sv rtl/itch_parser.sv rtl/order_book.sv rtl/trade_signal.sv rtl/risk_gate.sv rtl/top_csr.sv rtl/top.sv tb/replay/replay_rtl.cpp tb/replay/itch_file_reader.cpp -LDFLAGS -lz -o replay_rtl
 ./obj_dir/replay_rtl ~/data/itch/12302019.NASDAQ_ITCH50.gz <TICKER> [msgs per packet]
 */
 // --public-flat-rw is only so this tb can see the FSM states inside top and know when the pipeline is empty

@@ -8,7 +8,7 @@ import numpy, time, os
 CORE_PERIOD_NS = 4.167 # 1/240 MHz
 
 # matching localparams in csr module
-REG_CONTROL = 0x00 # [0] arm, [2] gap [3] fired [4] broken framing [5] another session. those 4 block arming, write 1 to clear
+REG_CONTROL = 0x00 # [0] arm, [2] gap [3] fired [4] broken framing [5] another session [6] risk gate blocked an order. those 5 block arming, write 1 to clear
 REG_TRIGGER_PRICE = 0x04
 REG_ORDER_SHARES = 0x08
 REG_SPREAD_MAX = 0x0C
@@ -34,7 +34,17 @@ REG_INGEST_LATENCY = 0x58
 REG_SYMBOL_STATE = 0x5C # [7:0] last H state, [8] Nasdaq op halt, [9] allowed to trade, [10] book ok, [11] book clearing, [12] saw the open
 REG_DUP_COUNT = 0x60 # packets dropped as repeats
 REG_MSG_ERROR_COUNT = 0x64 # msgs dropped because their type or length didn't match
-REG_SNAPSHOT = 0x6C # everything from 0x20 to 0x64 reads what it was at the last write here
+REG_SNAPSHOT = 0x6C # everything from 0x20 to 0x64 and 0x8C to 0x98 reads what it was at the last write here
+# risk limits. all 0 after a reset, and nothing gets out until they're set
+REG_POSITION = 0x70 # shares we really have. writing it also says everything sent before is settled
+REG_MAX_POSITION = 0x74 # most shares, long or short
+REG_MAX_SHARES = 0x78 # biggest single order
+REG_PRICE_BAND = 0x7C # how far past the market our price can be
+REG_MIN_GAP = 0x80 # cycles between orders
+REG_MAX_ORDERS = 0x84 # per window
+REG_WINDOW = 0x88 # cycles, 0 = the window never ends
+REG_BLOCKED_COUNT = 0x8C # orders the risk gate stopped
+REG_BLOCK_REASON = 0x90 # [0] disarmed [1] halt or bad book [2] size [3] price [4] position [5] gap [6] too many [7] settings just changed
 
 # program the fpga
 ol = Overlay('tick2trade.bit')
@@ -49,6 +59,13 @@ settings = {
     REG_SPREAD_MAX: 1000,
     REG_SIZE_MIN: 100,
     REG_SIDE: 1,
+    REG_POSITION: 0,
+    REG_MAX_POSITION: 1000,
+    REG_MAX_SHARES: 500,
+    REG_PRICE_BAND: 10000, # $1.00
+    REG_MIN_GAP: 0,
+    REG_MAX_ORDERS: 1,
+    REG_WINDOW: 0,
 }
 for reg, value in settings.items():
     csr.write(reg, value)
@@ -62,7 +79,7 @@ for reg, value in settings.items():
     if csr.read(reg) != value:
         raise SystemExit(f'setting 0x{reg:02x} reads {csr.read(reg)}, wanted {value}, not arming')
 # clear, look, then arm. anything that goes wrong after the look blocks the arm
-csr.write(REG_CONTROL, 0x3C)
+csr.write(REG_CONTROL, 0x7C)
 csr.write(REG_SNAPSHOT, 1)
 if csr.read(REG_GAP_COUNT) or csr.read(REG_MSG_ERROR_COUNT):
     raise SystemExit('lost or broken msgs before we even started, not arming')
@@ -135,6 +152,7 @@ print(f'best_bid_shares = {csr.read(REG_BEST_BID_SHARES)}')
 print(f'best_ask_shares = {csr.read(REG_BEST_ASK_SHARES)}')
 print(f'spread = {csr.read(REG_SPREAD)}')
 print(f'fire_count = {csr.read(REG_FIRE_COUNT)}')
+print(f'blocked_count = {csr.read(REG_BLOCKED_COUNT)}; last reason = 0x{csr.read(REG_BLOCK_REASON):02x}')
 print(f'miss_count = {csr.read(REG_MISS_COUNT)}')
 print(f'overflow_count = {csr.read(REG_OVERFLOW_COUNT)}')
 print(f'level_collision = {csr.read(REG_LEVEL_COLLISION)}')

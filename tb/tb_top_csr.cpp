@@ -635,16 +635,18 @@ static void test_symbol_change_disarms(){
 // arming used to wipe the trip bits, so one that landed right before the arm write went unseen
 static void test_no_arming_over_a_trip(){
     std::printf("TEST13: can't arm until software clears what tripped\n");
-    for (uint32_t bit : {0x4, 0x8, 0x10, 0x20}){ // gap, fire, framing, another session
+    for (uint32_t bit : {0x4, 0x8, 0x10, 0x20, 0x40}){ // gap, fire, framing, another session, risk gate
         Vtop_csr *dut = fresh_dut();
         check(axi_read(dut, REG_CONTROL), 0x0, "software looks, nothing tripped");
         dut->gap_detected = bit == 0x4;
         dut->order_fire = bit == 0x8;
         dut->frame_error = bit == 0x10;
         dut->session_error = bit == 0x20;
+        dut->order_blocked = bit == 0x40;
         tick(dut);
         dut->gap_detected = 0;
         dut->order_fire = 0;
+        dut->order_blocked = 0;
         dut->session_error = 0;
         dut->frame_error = 0;
         axi_write(dut, REG_CONTROL, 0x1); // too late, it didn't see that
@@ -749,15 +751,26 @@ static void test_snapshot(){
     delete dut;
 }
 
+static constexpr int NUM_REGS = 64; // 8b address, 4 bytes each
+static bool is_setting(uint32_t reg){
+    return (reg >= 1 && reg <= 6) || (reg >= 28 && reg <= 34);
+}
+static bool is_status(uint32_t reg){
+    return (reg >= 8 && reg <= 25) || (reg >= 35 && reg <= 38);
+}
+
 // what the registers should hold, written from the rules and not from the RTL
 // a write counts once its response shows up, so an early, late, lost or repeated one doesn't match
 struct CsrModel {
-    uint32_t staged[7] = {}; // by register number: 1 price, 2 shares, 3 spread, 4 size, 5 locate, 6 side
-    uint32_t in_use[7] = {};
+    uint32_t staged[NUM_REGS] = {}; // by register number: 1 price, 2 shares, 3 spread, 4 size, 5 locate, 6 side, 28 to 34 the risk limits
+    uint32_t in_use[NUM_REGS] = {};
     bool armed = false;
-    uint32_t trips = 0; // [2] gap [3] fire [4] framing [5] another session, same spots as REG_CONTROL
-    uint32_t held[26] = {}; // status at the last snapshot, by register number
+    uint32_t trips = 0; // [2] gap [3] fire [4] framing [5] another session [6] risk gate, same spots as REG_CONTROL
+    uint32_t held[NUM_REGS] = {}; // status at the last snapshot, by register number
     bool restart = false;
+    bool load = false;
+    bool new_position = false;
+    bool position_written = false; // since the last commit
 
     // status is what was on the ports when the write happened
     void write(uint32_t reg, uint32_t data, uint8_t strb, const uint32_t *status){
@@ -772,28 +785,32 @@ struct CsrModel {
             armed = (data & 1) && !trips;
             trips &= ~data;
         }
-        else if (reg >= 1 && reg <= 6){
+        else if (is_setting(reg)){
             uint32_t width = reg == 5 ? 0xFFFF : reg == 6 ? 0x1 : 0xFFFFFFFF;
             staged[reg] = ((staged[reg] & ~mask) | data) & width;
+            position_written = position_written || (reg == 28 && strb != 0);
         }
         else if (reg == 7 && (data & 1)){
-            for (int i = 1; i <= 6; i++){
+            for (int i = 0; i < NUM_REGS; i++){
                 in_use[i] = staged[i];
             }
             armed = false;
+            load = true;
+            new_position = position_written;
+            position_written = false;
         }
         else if (reg == 26 && (data & 1)){
             restart = true;
             armed = false;
         }
         else if (reg == 27 && (data & 1)){
-            for (int i = 8; i < 26; i++){
+            for (int i = 0; i < NUM_REGS; i++){
                 held[i] = status[i];
             }
         }
     }
-    void events(bool gap, bool fire, bool framing, bool session){
-        uint32_t hit = (gap ? 0x4 : 0) | (fire ? 0x8 : 0) | (framing ? 0x10 : 0) | (session ? 0x20 : 0);
+    void events(bool gap, bool fire, bool framing, bool session, bool risk){
+        uint32_t hit = (gap ? 0x4 : 0) | (fire ? 0x8 : 0) | (framing ? 0x10 : 0) | (session ? 0x20 : 0) | (risk ? 0x40 : 0);
         trips |= hit;
         armed = armed && !hit;
     }
@@ -827,7 +844,7 @@ static void test_random_against_model(uint32_t seed){
     Seen b_stall{"R1 B stalled"}, r_stall{"R1 R stalled"}, addr_first{"R3 address first"}, data_first{"R3 data first"},
         no_gaps{"R5 write with no gaps or stalls"}, read_past_b{"R6 read done during a B stall"}, write_past_r{"R6 write done during an R stall"},
         part_strb{"R8 partial write"}, status_read{"R10 status read"}, status_moved{"R24 status read after it moved on"}, snapshots{"R24 snapshot"}, restarts{"R23 restart"}, restart_armed{"R23 restart while armed"}, ro_write{"R11 write to RO or unmapped"}, unmapped_read{"R11 read of unmapped"},
-        stage_and_read{"R12 setting read while it's staged"}, commits{"R13 commit"}, commit_armed{"R14 commit while armed"}, commit_zero{"R15 commit with 0"},
+        stage_and_read{"R12 setting read while it's staged"}, commits{"R13 commit"}, commit_armed{"R14 commit while armed"}, commit_zero{"R15 commit with 0"}, new_positions{"R25 commit with a new position"}, old_positions{"R25 commit without one"},
         arms{"R17 armed"}, disarms{"R17 disarmed by a write"}, trip_armed{"R18 tripped while armed"}, trip_many{"R18 2+ trips at once"}, trip_vs_arm{"R19 trip in the same cycle as an arm"},
         refused{"R20 arm refused over a trip"}, clears{"R20 trip cleared"}, resets{"R21 reset"}, reset_mid{"R22 reset in the middle of a transaction"};
 
@@ -845,12 +862,12 @@ static void test_random_against_model(uint32_t seed){
         // a valid that hasn't been taken has to stay up with the same contents
         if (!dut->s_axi_awvalid && !drain && one_in(gap)){
             dut->s_axi_awvalid = 1;
-            dut->s_axi_awaddr = (one_in(5) ? rng() % 64 : one_in(4) ? 26 + rng() % 2 : rng() % 8) * 4;
+            dut->s_axi_awaddr = (one_in(5) ? rng() % 64 : one_in(4) ? 26 + rng() % 2 : one_in(4) ? 28 + rng() % 7 : rng() % 8) * 4;
         }
         if (!dut->s_axi_wvalid && !drain && one_in(gap)){
             dut->s_axi_wvalid = 1;
             uint32_t kind = rng() % 6;
-            dut->s_axi_wdata = kind < 2 ? 1 : kind == 2 ? 0x3C : kind == 3 ? 0 : rng();
+            dut->s_axi_wdata = kind < 2 ? 1 : kind == 2 ? 0x7C : kind == 3 ? 0 : rng();
             dut->s_axi_wstrb = one_in(5) ? rng() % 16 : 0xF;
         }
         if (drain && addrs.size() + dut->s_axi_awvalid != datas.size() + dut->s_axi_wvalid){ // let a half finished write finish
@@ -863,7 +880,7 @@ static void test_random_against_model(uint32_t seed){
         }
         if (!dut->s_axi_arvalid && !drain && one_in(gap)){
             dut->s_axi_arvalid = 1;
-            dut->s_axi_araddr = (one_in(2) ? rng() % 64 : rng() % 8) * 4;
+            dut->s_axi_araddr = (one_in(2) ? rng() % 64 : one_in(4) ? 28 + rng() % 7 : rng() % 8) * 4;
         }
         dut->s_axi_bready = drain || stall == 0 || one_in(stall);
         dut->s_axi_rready = drain || stall == 0 || one_in(stall);
@@ -878,13 +895,15 @@ static void test_random_against_model(uint32_t seed){
         dut->frame_error = one_in(events) || (dut->gap_detected && one_in(3));
 
         dut->session_error = one_in(events);
+        dut->order_blocked = one_in(events);
 
         // a different number on every status port every cycle
-        uint32_t st[26] = {};
-        for (int i = 8; i < 26; i++){
-            st[i] = rng();
+        uint32_t st[NUM_REGS] = {};
+        for (int i = 0; i < NUM_REGS; i++){
+            st[i] = is_status(i) ? rng() : 0;
         }
         st[23] &= 0x1FFF;
+        st[36] &= 0xFF;
         dut->best_bid_price = st[8]; dut->best_bid_shares = st[9]; dut->best_ask_price = st[10]; dut->best_ask_shares = st[11];
         dut->spread = st[12]; dut->fire_count = st[13]; dut->packet_count = st[14]; dut->gap_count = st[15];
         dut->miss_count = st[16]; dut->overflow_count = st[17]; dut->level_collision_count = st[18]; dut->fire_latency_cycles = st[19];
@@ -892,6 +911,7 @@ static void test_random_against_model(uint32_t seed){
         dut->trading_state = st[23] & 0xFF; dut->nasdaq_op_halted = st[23] >> 8 & 1; dut->symbol_trading = st[23] >> 9 & 1;
         dut->book_ok = st[23] >> 10 & 1; dut->book_clearing = st[23] >> 11 & 1; dut->book_from_open = st[23] >> 12 & 1;
         dut->dup_count = st[24]; dut->msg_error_count = st[25];
+        dut->blocked_count = st[35]; dut->block_reason = st[36]; dut->sent_buys = st[37]; dut->sent_sells = st[38];
         dut->eval();
 
         bool aw = dut->s_axi_awvalid && dut->s_axi_awready;
@@ -902,11 +922,13 @@ static void test_random_against_model(uint32_t seed){
         uint32_t rdata_was = dut->s_axi_rdata;
         uint32_t ar_reg = dut->s_axi_araddr >> 2;
         // a read gives what was there the cycle it got accepted
-        uint32_t want = ar_reg == 0 ? model.control() : ar_reg <= 6 ? model.in_use[ar_reg] : ar_reg >= 8 && ar_reg < 26 ? model.held[ar_reg] : 0;
+        uint32_t want = ar_reg == 0 ? model.control() : is_setting(ar_reg) ? model.in_use[ar_reg] : is_status(ar_reg) ? model.held[ar_reg] : 0;
 
         dut->clk = 1;
         dut->eval();
-        model.restart = false; // 1 cycle long
+        model.restart = false; // all 1 cycle long
+        model.load = false;
+        model.new_position = false;
 
         if (!dut->rst_n){
             resets.count++;
@@ -937,10 +959,10 @@ static void test_random_against_model(uint32_t seed){
             if (ar){
                 reads.push_back(want);
                 reads_in++;
-                status_read.count += ar_reg >= 8 && ar_reg < 26;
-                status_moved.count += ar_reg >= 8 && ar_reg < 26 && model.held[ar_reg] != 0 && model.held[ar_reg] != st[ar_reg];
-                unmapped_read.count += ar_reg >= 26;
-                stage_and_read.count += ar_reg >= 1 && ar_reg <= 6 && model.staged[ar_reg] != model.in_use[ar_reg];
+                status_read.count += is_status(ar_reg);
+                status_moved.count += is_status(ar_reg) && model.held[ar_reg] != 0 && model.held[ar_reg] != st[ar_reg];
+                unmapped_read.count += ar_reg >= 39;
+                stage_and_read.count += is_setting(ar_reg) && model.staged[ar_reg] != model.in_use[ar_reg];
             }
 
             // responses: held while stalled, 1 per request, in order
@@ -962,7 +984,9 @@ static void test_random_against_model(uint32_t seed){
                     writes_out++;
                     bool on = (wr.strb & 1) && (wr.data & 1);
                     part_strb.count += wr.strb != 0xF;
-                    ro_write.count += reg >= 8 && reg != 26 && reg != 27;
+                    ro_write.count += is_status(reg) || reg >= 39;
+                    new_positions.count += reg == 7 && on && model.position_written;
+                    old_positions.count += reg == 7 && on && !model.position_written;
                     snapshots.count += reg == 27 && on;
                     restarts.count += reg == 26 && on;
                     restart_armed.count += reg == 26 && on && model.armed;
@@ -998,11 +1022,11 @@ static void test_random_against_model(uint32_t seed){
             check(dut->s_axi_rvalid ? dut->s_axi_rresp : 0, 0, "R9 rresp OKAY");
 
             // events land after the write, so they win
-            int hits = dut->gap_detected + dut->order_fire + dut->frame_error + dut->session_error;
+            int hits = dut->gap_detected + dut->order_fire + dut->frame_error + dut->session_error + dut->order_blocked;
             trip_armed.count += hits && model.armed;
             trip_many.count += hits > 1;
             trip_vs_arm.count += hits && applied_arm;
-            model.events(dut->gap_detected, dut->order_fire, dut->frame_error, dut->session_error);
+            model.events(dut->gap_detected, dut->order_fire, dut->frame_error, dut->session_error, dut->order_blocked);
 
             // nothing gets stuck. a write may wait on a response software hasn't taken, a read never waits on a write
             write_wait = !addrs.empty() && !datas.empty() && !dut->s_axi_bvalid ? write_wait + 1 : 0;
@@ -1023,6 +1047,15 @@ static void test_random_against_model(uint32_t seed){
         check(dut->cfg_size_min, model.in_use[4], "R12-R16 size");
         check(dut->cfg_stock_locate, model.in_use[5], "R12-R16 locate");
         check(dut->cfg_side, model.in_use[6], "R12-R16 side");
+        check(dut->cfg_position, model.in_use[28], "R12-R16 position");
+        check(dut->cfg_max_position, model.in_use[29], "R12-R16 max position");
+        check(dut->cfg_max_shares, model.in_use[30], "R12-R16 max shares");
+        check(dut->cfg_price_band, model.in_use[31], "R12-R16 price band");
+        check(dut->cfg_min_gap, model.in_use[32], "R12-R16 min gap");
+        check(dut->cfg_max_orders, model.in_use[33], "R12-R16 max orders");
+        check(dut->cfg_window, model.in_use[34], "R12-R16 window");
+        check(dut->cfg_load, model.load, "R25 load pulse");
+        check(dut->cfg_new_position, model.new_position, "R25 new position");
         if (failures != failures_before){
             std::printf("    seed %u, cycle %d\n", seed, cycle);
         }
@@ -1031,7 +1064,7 @@ static void test_random_against_model(uint32_t seed){
     check(writes_out, writes_in, "R5 1 response per write");
     check(reads_out, reads_in, "R5 1 response per read");
     for (const Seen &s : {b_stall, r_stall, addr_first, data_first, no_gaps, read_past_b, write_past_r, part_strb, status_read, status_moved, snapshots, restarts, restart_armed, ro_write, unmapped_read,
-                          stage_and_read, commits, commit_armed, commit_zero, arms, disarms, trip_armed, trip_many, trip_vs_arm, refused, clears, resets, reset_mid}){
+                          stage_and_read, commits, commit_armed, commit_zero, new_positions, old_positions, arms, disarms, trip_armed, trip_many, trip_vs_arm, refused, clears, resets, reset_mid}){
         if (seed == 1){
             std::printf("    %-42s %llu\n", s.rule, (unsigned long long)s.count);
         }
