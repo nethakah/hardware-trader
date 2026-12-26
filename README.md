@@ -2,11 +2,13 @@ An open source Nasdaq trading system on an FPGA (Xilinx ZCU104), written in Syst
 
 It decides in 33 ns, measured on the board with v1.0.0. That's 8 clock cycles at 240 MHz, from the last byte of a new order to ours firing.
 
-What works today is the core below, tested on a full real Nasdaq day. The goal is everything around a trading algorithm, so the only thing you bring is your own. A trading firm could wire it into the exchange, and everyone else could trade through a broker.
+What works today is the core below. On a real Nasdaq day it matched our software model on every message for VALX, 241,700 of them. The book is still small, so about half of all stocks fit for a full day, and busy ones like AAPL don't yet. When it runs out of room, it stops trading.
+
+The goal is everything around a trading algorithm, so the only thing you bring is your own. A trading firm could wire it into the exchange, and everyone else could trade through a broker.
 
 ![datapath](docs/datapath.png)
 
-1. async_fifo moves packets from the 100 MHz DMA clock to the 240 MHz core clock.
+1. async_fifo moves packets from the DMA clock to the core clock.
 2. moldudp_deframer takes the packet header off and checks that no messages are missing.
 3. itch_parser turns the bytes into messages.
 4. order_book keeps every order for 1 stock and works out the best bid and ask.
@@ -87,7 +89,7 @@ Done:
 - [x] SVAs on every module
 - [x] Risk gate
 - [x] Formal proofs of top_csr, trade_signal and risk_gate
-- [x] Full real Nasdaq day through the model, and through the RTL in Verilator
+- [x] Full real Nasdaq day through the model, and VALX's day through the RTL in Verilator
 - [x] Running on the ZCU104 over AXI-DMA
 - [x] Multi-symbol sizing on a real day
 
